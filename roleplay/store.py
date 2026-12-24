@@ -2,6 +2,7 @@
 
 記憶は「どのターンの時点で生まれ、どのターンで変わったか」を持つ。
 view(at=n) は n ターン目が終わった時点の状態を返し、rewind(n) はそこまで実際に戻す。
+事実は数ターン分をまとめて取り出すので、turn はその区切りのターン、source は実際に起きたターンを表す。
 """
 
 import json
@@ -30,7 +31,7 @@ CREATE TABLE IF NOT EXISTS facts (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
   content TEXT NOT NULL, knowers TEXT NOT NULL, manual INTEGER NOT NULL DEFAULT 0,
-  turn INTEGER NOT NULL, ended INTEGER);
+  turn INTEGER NOT NULL, ended INTEGER, source INTEGER);
 CREATE INDEX IF NOT EXISTS facts_session ON facts(session_id);
 CREATE TABLE IF NOT EXISTS summaries (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -66,6 +67,8 @@ class Store:
         with self._open() as db:
             for statement in SCHEMA.split(";"):
                 db.execute(statement)
+            if "source" not in {r["name"] for r in db.execute("PRAGMA table_info(facts)")}:
+                db.execute("ALTER TABLE facts ADD COLUMN source INTEGER")  # 最初の版で作ったデータ
 
     @contextmanager
     def _open(self, write: bool = False):
@@ -177,7 +180,7 @@ class Store:
             turns = db.execute("SELECT n, player, reply FROM turns WHERE session_id = ? AND n <= ? ORDER BY n",
                                (id, at)).fetchall()
             facts = db.execute(
-                "SELECT id, content, knowers, manual, turn FROM facts "
+                "SELECT id, content, knowers, manual, turn, coalesce(source, turn) AS source FROM facts "
                 "WHERE session_id = ? AND turn <= ? AND (ended IS NULL OR ended > ?) ORDER BY turn, id",
                 (id, at, at)).fetchall()
             summary = db.execute(
@@ -197,6 +200,15 @@ class Store:
             "remembered": -1 if through is None else through,
             "beats": [b["beat"] for b in beats],
         }
+
+    def facts_by(self, id: int, at: int) -> list[dict]:
+        """at ターン目までに起きた事実。後からまとめて取り出したものも含む。"""
+        with self._open() as db:
+            rows = db.execute(
+                "SELECT content, knowers, coalesce(source, turn) AS source FROM facts WHERE session_id = ? "
+                "AND coalesce(source, turn) <= ? AND (ended IS NULL OR ended > ?) ORDER BY source, id",
+                (id, at, at)).fetchall()
+        return [{**dict(r), "knowers": json.loads(r["knowers"])} for r in rows]
 
     def add_turn(self, id: int, n: int, epoch: int, player: str, reply: str) -> None:
         """n ターン目として保存する。n 以降が既にあれば、そこまで戻してから置き換える。"""
@@ -241,9 +253,9 @@ class Store:
     # 記憶
 
     @staticmethod
-    def _add_fact(db, id, content, knowers, turn, manual=False) -> None:
-        db.execute("INSERT INTO facts (session_id, content, knowers, manual, turn) VALUES (?,?,?,?,?)",
-                   (id, content, _dump(knowers), int(manual), turn))
+    def _add_fact(db, id, content, knowers, turn, manual=False, source=None) -> None:
+        db.execute("INSERT INTO facts (session_id, content, knowers, manual, turn, source) VALUES (?,?,?,?,?,?)",
+                   (id, content, _dump(knowers), int(manual), turn, turn if source is None else source))
 
     def edit_fact(self, id: int, fact_id: int | None, content: str | None, knowers: list[str]) -> None:
         """手での追加・修正・削除(content が None)。今のターンに結び付ける。"""
@@ -267,7 +279,7 @@ class Store:
     def remember(self, id: int, epoch: int, through: int, facts, changed, learned, beats) -> None:
         """through ターン目までを読んで得た記憶を加える。
 
-        facts: [(内容, 知っている人物)]、changed: [事実の id]、learned: {事実の id: 加わった人物}
+        facts: [(内容, 知っている人物, 起きたターン)]、changed: [事実の id]、learned: {事実の id: 加わった人物}
         """
         with self._open(write=True) as db:
             self._guard(db, id, epoch)
@@ -287,8 +299,8 @@ class Store:
                     turn = max(through, fact["turn"])
                     db.execute("UPDATE facts SET ended = ? WHERE id = ?", (turn, fact_id))
                     self._add_fact(db, id, fact["content"], known + more, turn, fact["manual"])
-            for content, knowers in facts:
-                self._add_fact(db, id, content, knowers, through)
+            for content, knowers, source in facts:
+                self._add_fact(db, id, content, knowers, through, source=source)
             for beat in beats:
                 db.execute("INSERT OR IGNORE INTO beats VALUES (?,?,?)", (id, beat, through))
             db.execute("INSERT INTO memory_runs VALUES (?,?)", (id, through))

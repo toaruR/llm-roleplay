@@ -63,6 +63,7 @@ class Base(unittest.TestCase):
             self.store.add_turn(id, view["last"] + 1, view["epoch"], message, f"{message}への返事")
 
     def remember(self, through, facts=(), changed=(), learned=None, beats=()):
+        facts = [(content, knowers, through) for content, knowers in facts]
         self.store.remember(self.id, self.store.view(self.id)["epoch"], through, facts, changed, learned or {}, beats)
 
     def contents(self, at=None):
@@ -164,6 +165,16 @@ class StoreTest(Base):
         self.store.view(other)
 
 
+    def test_opens_data_from_the_first_version(self):
+        self.play("1")
+        self.remember(1, [("古い事実", ["プレーヤー"])])
+        with self.store._open() as db:
+            db.execute("ALTER TABLE facts DROP COLUMN source")
+        self.store = Store(self.store.path)
+        self.assertEqual(self.fact("古い事実")["source"], 1)
+        self.assertEqual(len(self.store.facts_by(self.id, 1)), 2)
+
+
 class PromptTest(Base):
     def test_contains_settings_knowledge_and_plot_state(self):
         self.play("鍵を置く")
@@ -206,10 +217,11 @@ class MemoryTest(Base):
         self.assertEqual(self.llm.prompts, [])
         self.play("2")
         secret = self.fact("ミオは合鍵を隠している")["id"]
-        self.llm.answers = [{"facts": [{"content": "鍵は赤い", "knowers": ["リン", "ガク", "ガク"]}],
+        self.llm.answers = [{"facts": [{"content": "鍵は赤い", "knowers": ["リン", "ガク", "ガク"], "turn": 1}],
                              "changed": [9999], "learned": [{"id": secret, "knowers": ["リン"]}], "beats": [1, 3, 9]}]
         memory.update(self.store, self.llm, self.id)
         self.assertEqual(self.fact("鍵は赤い")["knowers"], ["プレーヤー", "ガク"])
+        self.assertEqual((self.fact("鍵は赤い")["turn"], self.fact("鍵は赤い")["source"]), (2, 1))
         self.assertEqual(self.fact("ミオは合鍵を隠している")["knowers"], ["ミオ", "プレーヤー"])
         view = self.store.view(self.id)
         self.assertEqual((view["beats"], view["remembered"]), ([0], 2))  # 3番目は順番待ち
@@ -239,7 +251,7 @@ class MemoryTest(Base):
     def test_rewind_during_update_discards_result(self):
         self.play("1", "2", "3")
         self.llm.hook = lambda: self.store.rewind(self.id, 1)
-        self.llm.answers = [{**EMPTY, "facts": [{"content": "消えた話", "knowers": []}]}]
+        self.llm.answers = [{**EMPTY, "facts": [{"content": "消えた話", "knowers": [], "turn": 2}]}]
         with self.assertRaises(Conflict):
             memory.update(self.store, self.llm, self.id)
         self.assertNotIn("消えた話", self.contents())
@@ -376,6 +388,30 @@ class ServerTest(Base):
         for bad in ({"request": ""}, {"number": "1"}, {"number": True}, {"number": 9}, {"story": None}):
             body = {"story": STORY, "request": "x", "number": 1, **bad}
             self.assertEqual(self.call("POST", "/api/stories/revise", body)[0], 400, bad)
+
+    def person(self, index, at):
+        status, text = self.call("GET", f"/api/sessions/{self.id}/people/{index}?at={at}")
+        self.assertEqual(status, 200, text)
+        return json.loads(text)
+
+    def test_person_shows_only_what_the_player_knew_then(self):
+        for n, reply in enumerate(["窓辺にミオが立つ。\nミオ「……誰」\nガク「ミオ「さん」でさあ」", "ミオ 「一」", "ミオ「二」\nミオ『三』"], 1):
+            self.store.add_turn(self.id, n, 0, "x", reply)
+        secret = self.fact("ミオは合鍵を隠している")["id"]
+        self.store.remember(self.id, 0, 3, [("ミオは泳げない", ["プレーヤー"], 2), ("ミオはガクが苦手", ["ガク"], 1),
+                                            ("ガクは商人", ["プレーヤー"], 1)], [], {secret: ["プレーヤー"]}, [])
+        one, two, three = (self.person(0, n) for n in (1, 2, 3))
+        self.assertEqual((one["facts"], one["first"]), ([], {"n": 1, "text": "窓辺にミオが立つ。"}))
+        self.assertEqual([s["text"] for s in one["speech"]], ["「……誰」"])
+        self.assertEqual(two["facts"], [{"n": 2, "text": "ミオは泳げない"}])
+        self.assertEqual([f["text"] for f in three["facts"]], ["ミオは泳げない", "ミオは合鍵を隠している"])
+        self.assertEqual([s["text"] for s in three["speech"]], ["「一」", "「二」", "『三』"])
+        self.assertEqual(self.person(0, 0)["first"], None)
+        self.assertNotIn("短く話す", json.dumps([one, two, three], ensure_ascii=False))
+        for path in ("9?at=1", "0?at=4"):
+            self.assertEqual(self.call("GET", f"/api/sessions/{self.id}/people/{path}")[0], 404)
+        for path in ("0", "0?at=-1", "0?at=x"):
+            self.assertEqual(self.call("GET", f"/api/sessions/{self.id}/people/{path}")[0], 400)
 
     def test_bad_requests(self):
         self.assertEqual(self.call("GET", "/")[0], 200)

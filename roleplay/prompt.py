@@ -24,6 +24,7 @@ NARRATOR = f"""あなたはロールプレイの語り手です。地の文と�
 # 語り方
 - {PLAYER}の台詞、行動、気持ち、選択を勝手に書かない。{PLAYER}が動ける余地を残して止める。
 - 台詞は 名前「台詞」 の形で書き、地の文とは行を分ける。その場にいる人物だけが話す。
+  名前は「登場人物」の見出しどおりに書き、省略しない。
 - 登場人物の性格と口調を守り、互いに混ぜない。全員を毎回話させる必要はない。
 - 1回の返事は 150〜400 字を目安にし、場面を少しだけ進める。同じ言い回しや展開を繰り返さない。
 - 記号での装飾、見出し、箇条書き、選択肢の提示、設定やルールの説明はしない。物語の文章だけを書く。
@@ -137,7 +138,7 @@ def turn_prompt(view: dict, player: str) -> str:
     best = sorted(scores, key=lambda i: (-scores[i], -i))[:MAX_FOUND]
     found = [{**old[i], "reply": old[i]["reply"][:FOUND_CHARS]} for i in sorted(best)]
     facts = "\n".join(
-        f"- (ターン{f['turn']}) {f['content']} [知っている人物: {'、'.join(f['knowers']) or 'なし'}]"
+        f"- (ターン{f['source']}) {f['content']} [知っている人物: {'、'.join(f['knowers']) or 'なし'}]"
         for f in _facts(view, query))
 
     def build() -> str:

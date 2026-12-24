@@ -302,10 +302,34 @@ async function playPage() {
 
 // 会話
 
-function prose(text, names) {
+/** 文章の中の名前を探す正規表現。「ガクガク」のように、同じ種類の文字が続く語の一部は拾わない。 */
+function namePattern(names) {
+  if (!names.length) return null;
+  const kinds = ['[\\p{Script=Katakana}ー]', '\\p{Script=Han}', '[A-Za-z]'];
+  const edge = char => kinds.find(k => new RegExp(k, 'u').test(char));
+  return new RegExp(names.map(name => {
+    const [before, after] = [edge([...name][0]), edge([...name].at(-1))];
+    return (before ? `(?<!${before})` : '') + name.replace(/[.*+?^${}()|[\]\\\/-]/g, '\\$&') + (after ? `(?!${after})` : '');
+  }).join('|'), 'gu');
+}
+
+/** 返事を段落に分ける。open があれば、登場人物の名前を押せるようにする。names は長い順。 */
+function prose(text, names, open) {
+  const link = (name, props) => h('button.name', { type: 'button', title: `${name}について分かっていること`, onclick: action(() => open(name)), ...props }, name);
+  const pattern = open && namePattern(names);
+  const linked = line => {
+    if (!pattern) return [line];
+    const parts = [];
+    let from = 0;
+    for (const match of line.matchAll(pattern)) {
+      parts.push(line.slice(from, match.index), link(match[0], { tabIndex: -1 }));
+      from = match.index + match[0].length;
+    }
+    return [...parts, line.slice(from)];
+  };
   return h('div.prose', {}, lines(text).map(line => {
     const name = names.find(n => line.startsWith(n) && /^\s*[「『]/.test(line.slice(n.length)));
-    return name ? h('p.line', {}, h('b', {}, name), line.slice(name.length).trim()) : h('p', {}, line);
+    return name ? h('p.line', {}, h('b', {}, open ? link(name) : name), linked(line.slice(name.length).trim())) : h('p', {}, linked(line));
   }));
 }
 
@@ -330,7 +354,7 @@ async function sessionPage(id, token) {
   function draw() {
     const last = session.turns.at(-1).n;
     log.replaceChildren(...session.turns.map(t => h('section.turn', {},
-      t.player && mine(t.player), prose(t.reply, names),
+      t.player && mine(t.player), prose(t.reply, names, name => openPerson(id, session.story.characters.indexOf(name), t.n)),
       h('div.tools', {},
         t.n === last && t.n > 0 && h('button.plain', { type: 'button', disabled: writing, onclick: () => write(t.player, true) }, '返事を作り直す'),
         t.n < last && h('button.plain', { type: 'button', disabled: writing, onclick: action(() => rewind(t.n)) }, 'ここまで戻る')))));
@@ -417,6 +441,42 @@ async function sessionPage(id, token) {
   ];
 }
 
+/** at ターン目までに、プレーヤーに分かっている人物の情報を出す。 */
+async function openPerson(id, index, at) {
+  const load = () => api('GET', `/sessions/${id}/people/${index}?at=${at}`);
+  const when = n => h('span.soft', {}, n ? `ターン ${n}` : '始まりの場面');
+  const box = h('dialog', { onclose: () => box.remove(), onclick: event => { if (event.target === box) box.close(); } });
+  function draw(p) {
+    box.replaceChildren(
+      h('div.row', {}, h('h2', { style: 'margin:0' }, p.name), h('button.push', { type: 'button', onclick: () => box.close() }, '閉じる')),
+      h('p.soft', {}, `${at ? `ターン ${at}` : '始まりの場面'}の時点で、プレーヤーに分かっていること`),
+      h('h2', {}, '分かっていること'),
+      p.facts.length ? h('ul.known', {}, p.facts.map(f => h('li', {}, f.text, ' ', when(f.n)))) : h('p.soft', {}, 'まだありません。'),
+      p.busy ? h('p.waiting', {}, '会話を読み直しています…')
+        : p.pending > 0 ? h('div.row', { style: 'margin-top:8px' }, h('span.soft', {}, `最近の ${p.pending} ターンは、まだ読み直していません。`), button('今すぐ読み直す', update)) : '',
+      p.error && !p.busy ? h('p.bad', {}, `前回の読み直しに失敗しました。${p.error}`) : '',
+      ...(p.first ? [h('h2', {}, '初めて出てきた場面'), h('p', {}, p.first.text, ' ', when(p.first.n))] : []),
+      ...(p.speech.length ? [h('h2', {}, '最近の台詞'), h('ul.known', {}, p.speech.map(s => h('li', {}, s.text, ' ', when(s.n))))] : []));
+  }
+  async function follow(p) {
+    draw(p);
+    while (p.busy && box.isConnected) {
+      await new Promise(resolve => setTimeout(resolve, 1000));
+      p = await load();
+      if (!p.busy) draw(p);
+    }
+  }
+  async function update() {
+    await api('POST', `/sessions/${id}/memory/update`);
+    await follow(await load());
+  }
+  const person = await load();
+  document.body.append(box);
+  draw(person);
+  box.showModal();
+  if (person.busy) follow(person).catch(error => say(error.message));
+}
+
 async function openMemory(id) {
   if (!confirm('登場人物の秘密や、この先の展開が見えることがあります。開きますか?')) return;
   const box = h('dialog', { onclose: () => { clearInterval(timer); box.remove(); } });
@@ -458,7 +518,7 @@ async function openMemory(id) {
       h('h2', {}, `事実 ${m.facts.length} 件`),
       ...m.facts.toReversed().map(f => {
         const holder = h('div.fact', {}, h('p', {}, f.content), h('div.row', {},
-          h('span.soft', {}, `知っている人物: ${f.knowers.join('、') || 'なし'} / ターン ${f.turn}${f.manual ? ' / 手で修正' : ''}`),
+          h('span.soft', {}, `知っている人物: ${f.knowers.join('、') || 'なし'} / ターン ${f.source}${f.manual ? ' / 手で修正' : ''}`),
           h('button.plain.push', { type: 'button', onclick: () => factForm(m, f, holder) }, '直す'),
           button('消す', async () => { await api('DELETE', `${path}/facts/${f.id}`); await refresh(); }, '.plain.danger')));
         return holder;

@@ -9,7 +9,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
-from . import memory, prompt, stories
+from . import memory, people, prompt, stories
 from .llm import Claude, LLMError
 from .store import Conflict, NotFound, Store
 from .stories import Invalid
@@ -54,6 +54,17 @@ class App:
             "busy": self.keeper.busy(id), "pending": view["last"] - max(view["remembered"], 0),
             "characters": [c["name"] for c in view["story"]["characters"]],
             "plot": [{"text": text, "done": i in view["beats"]} for i, text in enumerate(plot)],
+        }
+
+    def person(self, id: int, index: int, at: int) -> dict:
+        view = self.store.view(id)
+        names = [c["name"] for c in view["story"]["characters"]]
+        if index >= len(names) or not 0 <= at <= view["last"]:
+            raise NotFound
+        return {
+            **people.known(names[index], view["turns"][:at + 1], self.store.facts_by(id, at)),
+            "at": at, "pending": max(0, at - max(view["remembered"], 0)),
+            "busy": self.keeper.busy(id), "error": view["memory_error"],
         }
 
     def reply(self, id: int, player: str, again: bool, on_text) -> None:
@@ -209,6 +220,12 @@ class Handler(BaseHTTPRequestHandler):
             raise
         return STREAMED
 
+    def person(self, id, index, *, query, **_):
+        at = query.get("at", [""])[0]
+        if not re.fullmatch(r"[0-9]{1,9}", at):
+            raise Invalid("ターンの番号が正しくありません。")
+        return self.app.person(id, index, int(at))
+
     def rewind(self, id, *, body, **_):
         to = body.get("to")
         if type(to) is not int:
@@ -248,6 +265,7 @@ ROUTES = [
     ("DELETE", "/api/sessions" + ID, lambda h, id, **_: h.app.store.delete_session(id)),
     ("POST", "/api/sessions" + ID + "/turns", Handler.turn),
     ("POST", "/api/sessions" + ID + "/rewind", Handler.rewind),
+    ("GET", "/api/sessions" + ID + "/people" + ID, Handler.person),
     ("GET", "/api/sessions" + ID + "/memory", lambda h, id, **_: h.app.memory(id)),
     ("POST", "/api/sessions" + ID + "/memory/update", lambda h, id, **_: h.app.keeper.request(id, force=True)),
     ("PUT", "/api/sessions" + ID + "/summary",

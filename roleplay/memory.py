@@ -18,7 +18,8 @@ def _object(properties: dict) -> dict:
 
 
 FACT_SCHEMA = _object({
-    "facts": {"type": "array", "items": _object({"content": {"type": "string"}, "knowers": _STRINGS})},
+    "facts": {"type": "array", "items": _object(
+        {"content": {"type": "string"}, "knowers": _STRINGS, "turn": {"type": "integer"}})},
     "changed": {"type": "array", "items": {"type": "integer"}},
     "learned": {"type": "array", "items": _object({"id": {"type": "integer"}, "knowers": _STRINGS})},
     "beats": {"type": "array", "items": {"type": "integer"}},
@@ -30,6 +31,8 @@ FACT_SYSTEM = f"""あなたはロールプレイの記録係です。新しい�
 
 - facts: 新しく分かった事実。約束、持ち物や物の場所、関係や気持ちの変化、秘密、怪我、名前、決めたことなど。
   - 1件を 60 字以内の短い文にする。「彼」「それ」などを使わず、名前と物をはっきり書く。
+    登場人物の名前は、省略せず一覧のとおりに書く。
+  - turn: その事実が分かったターンの番号。
   - 既にある事実、設定に書かれていること、その場限りの動作や情景は書かない。なければ空にする。
   - 誰かの推測や嘘は、「ガクは〜と言った」のように、発言として書く。
   - knowers: その事実を知っている人物全員。その場で見聞きした人物だけを入れる。いなかった人物、眠っていた人物、
@@ -69,7 +72,9 @@ def extract(store, llm, view: dict, through: int) -> None:
     ])
     answer = llm.ask_json(FACT_SYSTEM, prompt, FACT_SCHEMA)
     known = {f["id"] for f in view["facts"]}
-    facts = [(f["content"].strip(), _known_as(f["knowers"], view)) for f in answer["facts"] if f["content"].strip()]
+    facts = [(f["content"].strip(), _known_as(f["knowers"], view),
+              f["turn"] if view["remembered"] < f["turn"] <= through else through)
+             for f in answer["facts"] if f["content"].strip()]
     learned = {l["id"]: _known_as(l["knowers"], view) for l in answer["learned"] if l["id"] in known}
     happened = [i for i in waiting if i + 1 in answer["beats"]]
     if story["mode"] == "must":  # 順番どおりに起きた分だけ済みにする
