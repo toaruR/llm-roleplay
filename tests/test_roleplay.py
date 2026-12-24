@@ -292,8 +292,11 @@ class PeopleTest(Base):
         self.assertEqual(after["facts"][0]["text"], "久住は若い女に茶を出した")
         self.assertEqual(before["first"]["n"], 0)
         self.assertEqual([s["text"] for s in after["speech"]], ["「……茶でも飲むか」", "「久住だ」", "「寝ろ」"])
-        self.assertEqual([p["name"] for p in people.unnamed(self.PEOPLE, turns[:2])], ["久住 冬彦", "篠原 灯"])
-        self.assertEqual([p["name"] for p in people.unnamed(self.PEOPLE, turns)], ["篠原 灯"])
+        self.assertEqual(people.partly_known(self.PEOPLE, turns[:2]), [("久住 冬彦", "小屋番の男"), ("篠原 灯", "若い女")])
+        self.assertEqual(people.partly_known(self.PEOPLE, turns), [("久住 冬彦", "久住"), ("篠原 灯", "若い女")])
+        for full in ("久住 冬彦だ", "久住冬彦だ"):
+            self.assertEqual(people.partly_known(self.PEOPLE[:1], [{"reply": full}]), [])
+        self.assertEqual(people.partly_known([{"name": "ミオ", "alias": "女"}], [{"reply": "ミオ「やあ」"}]), [])
 
     def test_prompt_and_memory_use_the_alias(self):
         story = stories.clean_story({**STORY, "rules": [], "characters": self.PEOPLE})
@@ -301,7 +304,7 @@ class PeopleTest(Base):
         self.assertIn("- 久住 冬彦 → 小屋番の男", prompt.turn_prompt(self.store.view(self.id), "x"))
         self.store.add_turn(self.id, 1, 0, "x", "小屋番の男「久住だ」")
         text = prompt.turn_prompt(self.store.view(self.id), "x")
-        self.assertNotIn("久住 冬彦 →", text)
+        self.assertIn("- 久住 冬彦 → 久住\n", text)
         self.assertIn("- 篠原 灯 → 若い女", text)
         self.llm.answers = [{**EMPTY, "facts": [{"content": "名乗った", "knowers": ["小屋番の男", "瀬尾"], "turn": 1}]}]
         memory.update(self.store, self.llm, self.id, force=True)

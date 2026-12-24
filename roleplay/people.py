@@ -14,7 +14,7 @@ KINDS = ("ァ-ヺー", "一-鿿々", "A-Za-z")
 def _split(name: str) -> list[str]:
     """「久住 冬彦」から、続けて書いた形、姓、名を作る。"""
     parts = [p for p in re.split(r"[\s・=＝]+", name) if p]
-    return list(dict.fromkeys([name, "".join(parts), *parts]))
+    return [name, *dict.fromkeys(["".join(parts), *parts])]
 
 
 def _pattern(text: str) -> str | None:
@@ -32,7 +32,7 @@ def names(characters: list[dict]) -> list[dict]:
     """人物を指す書き方を長い順に返す。person は人物の位置、alias は名前が分かるまでの呼び方かどうか。"""
     found = []
     for i, person in enumerate(characters):
-        found += [{"text": t, "person": i, "alias": False} for t in _split(person["name"])]
+        found += [{"text": t, "person": i, "alias": False} for t in dict.fromkeys(_split(person["name"]))]
         if person.get("alias"):
             found.append({"text": person["alias"], "person": i, "alias": True})
     full = {p["name"] for p in characters}
@@ -64,9 +64,10 @@ def shown(characters: list[dict], turns: list[dict]) -> list[str | None]:
     return result
 
 
-def unnamed(characters: list[dict], turns: list[dict]) -> list[dict]:
-    """呼び方が決めてあり、名前がまだ会話に出ていない人物。"""
-    return [p for p, name in zip(characters, shown(characters, turns)) if p.get("alias") and name is None]
+def partly_known(characters: list[dict], turns: list[dict]) -> list[tuple[str, str]]:
+    """名前がすべては分かっていない人物の、(正式な名前, 今の書き方)。呼び方が決めてある人物だけが対象。"""
+    return [(p["name"], name or p["alias"]) for p, name in zip(characters, shown(characters, turns))
+            if p.get("alias") and name not in _split(p["name"])[:2]]
 
 
 def known(index: int, characters: list[dict], turns: list[dict], facts: list[dict]) -> dict:
