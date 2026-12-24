@@ -1,0 +1,493 @@
+const main = document.getElementById('main');
+const toast = document.getElementById('toast');
+
+/** 要素を作る。文字は必ずテキストとして入れるので、物語の内容が HTML として動くことはない。 */
+function h(tag, props = {}, ...children) {
+  const [name, ...classes] = tag.split('.');
+  const el = document.createElement(name);
+  if (classes.length) el.className = classes.join(' ');
+  for (const [key, value] of Object.entries(props)) {
+    if (key.startsWith('on')) el.addEventListener(key.slice(2), value);
+    else if (key in el) el[key] = value;
+    else el.setAttribute(key, value);
+  }
+  el.append(...children.flat().filter(c => c !== null && c !== undefined && c !== false));
+  return el;
+}
+
+let toastTimer;
+function say(message) {
+  toast.textContent = message;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { toast.textContent = ''; }, 6000);
+}
+
+async function api(method, path, body) {
+  let response;
+  try {
+    response = await fetch('/api' + path, {
+      method, ...(method === 'POST' || method === 'PUT'
+        ? { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body ?? {}) } : {}),
+    });
+  } catch {
+    throw new Error('サーバーに接続できません。起動しているか確認してください。');
+  }
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(data.error ?? '処理できませんでした。');
+  return data;
+}
+
+/** 押している間は二度押しを防ぎ、失敗したら理由を出す。 */
+function action(work) {
+  return async event => {
+    event.preventDefault();
+    const button = event.submitter ?? event.currentTarget;
+    button.disabled = true;
+    try { await work(event); } catch (error) { say(error.message); } finally { button.disabled = false; }
+  };
+}
+
+const button = (label, work, kind = '') => h('button' + kind, { type: 'button', onclick: action(work) }, label);
+const date = seconds => new Date(seconds * 1000).toLocaleString('ja-JP', { dateStyle: 'medium', timeStyle: 'short' });
+const lines = text => text.split('\n').map(t => t.trim()).filter(Boolean);
+
+function field(label, name, value, { note, rows, ...props } = {}) {
+  return h('label', {}, label, note && h('span.soft', {}, note),
+    h(rows ? 'textarea' : 'input', { name, value: value ?? '', ...(rows ? { rows } : {}), ...props }));
+}
+
+function choose(name, value, options, props = {}) {
+  return h('select', { name, ...props }, options.map(([v, label]) => h('option', { value: v, selected: v === value }, label)));
+}
+
+// 物語
+
+const MODES = [['guide', 'ゆるく導く'], ['must', '要所は必ず起こす'], ['seed', 'きっかけだけ']];
+const KINDS = ['世界のルール', 'プレーヤーの行動制限', '描写の範囲', '語り方の決まり'];
+let draft = null; // 下書きを編集画面へ渡す
+
+async function storiesPage() {
+  const stories = await api('GET', '/stories');
+  const request = h('textarea', { rows: 3, name: 'request', required: true, maxLength: 4000, placeholder: '例: 雪の山小屋で起きる、静かなミステリー。登場人物は3人' });
+  const status = h('p.waiting', { hidden: true }, '下書きを作っています。1分ほどかかることがあります…');
+  return [
+    h('div.head', {}, h('h1', {}, '物語'), h('a.button', { href: '#/stories/new' }, '空の状態から書く')),
+    h('form.panel', { onsubmit: action(async () => {
+      const here = location.hash;
+      status.hidden = false;
+      try {
+        const story = await api('POST', '/stories/draft', { request: request.value });
+        draft = story;
+        if (location.hash === here) location.hash = '#/stories/new';
+        else say('下書きができました。「空の状態から書く」で開けます。');
+      } finally { status.hidden = true; }
+    }) }, h('label', { style: 'margin-top:0' }, 'どんな物語にしますか', request),
+      h('div.row', { style: 'margin-top:10px' }, h('button.main', {}, 'AI に下書きさせる'), status)),
+    stories.length ? stories.map(s => h('article.panel', {},
+      h('h3', {}, s.title), h('p.clip', {}, s.world || s.opening),
+      h('div.row', {},
+        h('span.soft', {}, `${s.characters.map(c => c.name).join('、') || '登場人物なし'} / セッション ${s.sessions} 件`),
+        h('a.button.push', { href: `#/stories/${s.id}` }, '編集'),
+        button('複製', async () => { await api('POST', '/stories', { ...s, title: s.title + '(複製)' }); await render(); }),
+        button('削除', async () => {
+          if (!confirm(`「${s.title}」を削除しますか?元に戻せません。\n\n始めているセッション ${s.sessions} 件は残り、続きを遊べます。`)) return;
+          await api('DELETE', `/stories/${s.id}`); await render();
+        }, '.danger'))))
+      : h('p.empty', {}, 'まだ物語がありません。上に要望を書くと、AI が設定の下書きを作ります。'),
+  ];
+}
+
+const STORY_FIELDS = ['title', 'world', 'opening', 'player_role', 'mode'];
+const PERSON_FIELDS = ['name', 'personality', 'voice', 'sample', 'goal', 'relations'];
+
+async function storyPage(id) {
+  let story = { characters: [], rules: [], plot: [], mode: 'guide' };
+  if (id === 'new') { story = draft ?? story; }
+  else {
+    story = (await api('GET', '/stories')).find(s => s.id === Number(id));
+    if (!story) throw new Error('この物語は見つかりません。');
+  }
+  const sessions = story.sessions ?? 0;
+  const history = []; // AI が直す前の内容。「元に戻す」で使う
+  const holder = h('div');
+  const result = h('div.panel.result', { role: 'status', hidden: true });
+
+  /** 注文を送り、返ってきた案を画面に入れる。number は 1 から始まる人物の番号で、なければ物語全体。 */
+  async function revise(request, number, status) {
+    const before = read();
+    holder.inert = true; // 待っている間の書き込みが、案で消えないようにする
+    status.hidden = false;
+    let answer;
+    try { answer = await api('POST', '/stories/revise', { story: before, request, number }); }
+    finally { holder.inert = false; status.hidden = true; }
+    if (!holder.isConnected) return;
+    const count = show(answer.story, before);
+    if (count) history.push(before);
+    tell(count ? `${answer.note}(${count} か所。まだ保存していません)` : `変更はありませんでした。${answer.note}`);
+    result.scrollIntoView({ block: 'nearest' });
+  }
+  function tell(message) {
+    result.hidden = false;
+    result.replaceChildren(h('div.row', {}, h('p', { style: 'flex:1' }, message),
+      history.length > 0 && h('button', { type: 'button', onclick: () => {
+        show(history.pop());
+        tell('AI が直す前に戻しました。');
+      } }, '元に戻す')));
+  }
+
+  function order(label, placeholder, number) {
+    const input = h('input', { name: 'order', maxLength: 4000, placeholder, ariaLabel: label });
+    const status = h('p.waiting', { hidden: true }, 'AI が直しています。内容によっては1分ほどかかります…');
+    const send = button('直してもらう', async () => {
+      if (!input.value.trim()) { input.focus(); return; }
+      await revise(input.value.trim(), number?.(), status);
+    });
+    input.addEventListener('keydown', e => {
+      if (e.key !== 'Enter' || e.isComposing) return;
+      e.preventDefault(); // 保存ボタンの代わりにしない
+      send.click();
+    });
+    return h('div.order', {}, h('span.soft', {}, label), h('div.row', {}, input, send), status);
+  }
+
+  let read; // 今の画面の内容を設定の形で返す
+  /** 設定を画面に並べる。before があれば、違う項目に印を付けて、その数を返す。 */
+  function show(story, before) {
+    let changes = 0;
+    const same = (a, b) => JSON.stringify(a ?? '') === JSON.stringify(b ?? '');
+    const mark = (el, changed) => {
+      if (before && changed) { changes += 1; el.classList.add('changed'); }
+      return el;
+    };
+    const people = h('div');
+    const rules = h('div');
+    const targets = () => ['物語全体', '世界観', '展開', ...[...people.querySelectorAll('[name=name]')].map(i => i.value.trim()).filter(Boolean)];
+
+    function addPerson(p = {}, old = null) {
+      const item = (label, name, props) => mark(field(label, name, name === 'secrets' ? (p.secrets ?? []).join('\n') : p[name], props), !same(p[name], old?.[name]));
+      const box = h('section.panel.person', {},
+        h('div.row', {}, h('h3', {}, '登場人物'), h('button.plain.danger.push', { type: 'button', onclick: () => { box.remove(); refreshTargets(); } }, '外す')),
+        order('この人物に注文を付ける', '例: 老獪な感じに', () => [...people.children].indexOf(box) + 1),
+        item('名前', 'name', { required: true, oninput: () => refreshTargets() }),
+        item('性格・背景', 'personality', { rows: 2 }),
+        item('口調', 'voice', { rows: 2 }),
+        item('台詞の例', 'sample', { rows: 2 }),
+        item('目的', 'goal', { rows: 2 }),
+        item('他の人物やプレーヤーとの関係', 'relations', { rows: 2 }),
+        item('この人物だけが知っていること', 'secrets', { rows: 2, note: '1行に1件' }));
+      people.append(box);
+    }
+    function addRule(r = {}) {
+      const target = choose('target', r.target, [...new Set([...targets(), ...(r.target ? [r.target] : [])])].map(t => [t, t]), { ariaLabel: '規制の対象' });
+      const row = mark(h('div.rule', {}, target,
+        choose('kind', r.kind, KINDS.map(k => [k, k]), { ariaLabel: '規制の種類' }),
+        h('input', { name: 'text', value: r.text ?? '', ariaLabel: '規制の内容', placeholder: '例: 魔法は使えない' }),
+        h('button.plain.danger', { type: 'button', onclick: () => row.remove() }, '外す')), !before?.rules.some(x => same(x, r)));
+      rules.append(row);
+    }
+    function refreshTargets() {
+      for (const select of rules.querySelectorAll('[name=target]')) {
+        const value = select.value;
+        select.replaceChildren(...[...new Set(targets())].map(t => h('option', { value: t, selected: t === value }, t)));
+      }
+    }
+    // 人数が同じなら並び順、違えば名前で、直す前の人物と見比べる
+    const olds = before?.characters ?? [];
+    story.characters.forEach((p, i) => addPerson(p, olds.length === story.characters.length ? olds[i] : olds.find(o => o.name === p.name)));
+    story.rules.forEach(addRule);
+    if (before) {
+      changes += Math.max(0, olds.length - story.characters.length);
+const missing = (from, to) => from.rules.filter(r => !to.rules.some(x => same(x, r))).length;
+      changes += Math.max(0, missing(before, story) - missing(story, before)); // 減った規制
+    }
+
+    const values = (box, names) => Object.fromEntries(names.map(n => [n, box.querySelector(`[name=${n}]`).value.trim()]));
+    const item = (label, name, props) => mark(field(label, name, name === 'plot' ? story.plot.join('\n') : story[name], props), !same(story[name], before?.[name]));
+    const form = h('form', { onsubmit: action(async () => {
+      await api(id === 'new' ? 'POST' : 'PUT', '/stories' + (id === 'new' ? '' : '/' + id), read());
+      if (id === 'new') draft = null;
+      say('保存しました。');
+      location.hash = '#/stories';
+    }) },
+      item('題名', 'title', { required: true }),
+      item('世界観', 'world', { rows: 4, note: '時代、場所、状況' }),
+      item('始まりの場面', 'opening', { rows: 4, required: true, note: '最初に表示する文章' }),
+      item('プレーヤーの役', 'player_role', { note: '物語の中での立場。空欄でもよい' }),
+      item('展開', 'plot', { rows: 4, note: '起こしたい出来事を順に、1行に1件' }),
+      mark(h('label', {}, '展開の強さ', choose('mode', story.mode, MODES)), !same(story.mode, before?.mode)),
+      h('h2', {}, '登場人物'), people, h('button', { type: 'button', onclick: () => addPerson() }, '登場人物を加える'),
+      h('h2', {}, '規制'), rules, h('button', { type: 'button', onclick: () => addRule() }, '規制を加える'),
+      h('div.bar', {}, h('button.main', {}, '保存する'), h('a.button', { href: '#/stories' }, '戻る'),
+        sessions > 0 && h('span.soft', {}, `始めているセッション ${sessions} 件の設定は変わりません。`)));
+    read = () => ({
+      ...values(form, STORY_FIELDS),
+      plot: lines(form.querySelector('[name=plot]').value),
+      characters: [...people.children].map(box => ({
+        ...values(box, PERSON_FIELDS), secrets: lines(box.querySelector('[name=secrets]').value),
+      })),
+      rules: [...rules.children].map(row => values(row, ['target', 'kind', 'text'])),
+    });
+    holder.replaceChildren(h('div.panel', {}, order('物語全体に注文を付ける', '例: 登場人物をすべて男性に')), form);
+    return changes;
+  }
+  show(story);
+  return [h('div.head', {}, h('h1', {}, id === 'new' ? (draft ? '下書きを直す' : '新しい物語') : story.title)), result, holder];
+}
+
+// プロファイルとセッション
+
+function profileDialog(profile, done) {
+  const box = h('dialog', { onclose: () => box.remove() }, h('form', { onsubmit: action(async event => {
+    const data = Object.fromEntries(new FormData(event.target));
+    const saved = await api(profile ? 'PUT' : 'POST', '/profiles' + (profile ? '/' + profile.id : ''), data);
+    box.close();
+    await done(saved.id);
+  }) },
+    h('h2', {}, profile ? 'プロファイルを直す' : '新しいプロファイル'),
+    field('表示名', 'label', profile?.label, { required: true, note: '一覧で見分けるための名前' }),
+    field('物語の中での名前', 'name', profile?.name, { note: '登場人物からの呼ばれ方' }),
+    field('人物像', 'persona', profile?.persona, { rows: 4, note: '外見、性格、背景。空欄でもよい' }),
+    profile?.sessions > 0 && h('p.soft', { style: 'margin-top:10px' }, '始めているセッションの設定は変わりません。'),
+    h('div.row', { style: 'margin-top:18px' }, h('button.main', {}, '保存する'), h('button', { type: 'button', onclick: () => box.close() }, 'やめる'))));
+  document.body.append(box);
+  box.showModal();
+}
+
+async function playPage() {
+  const [profiles, stories] = await Promise.all([api('GET', '/profiles'), api('GET', '/stories')]);
+  const select = async id => { localStorage.setItem('profile', id); await render(); };
+  const add = h('button', { type: 'button', onclick: () => profileDialog(null, select) }, 'プロファイルを作る');
+  if (!profiles.length) {
+    return [h('div.head', {}, h('h1', {}, 'プレーヤーと続き')), h('div.empty', {}, h('p', { style: 'margin-bottom:12px' }, 'まず、物語の中で演じる人物のプロファイルを作ってください。'), add)];
+  }
+  const profile = profiles.find(p => p.id === Number(localStorage.getItem('profile'))) ?? profiles[0];
+  const sessions = await api('GET', `/profiles/${profile.id}/sessions`);
+  const groups = stories.map(s => ({ story: s, title: s.title, sessions: sessions.filter(x => x.story_id === s.id) }));
+  const orphans = Map.groupBy(sessions.filter(x => !stories.some(s => s.id === x.story_id)), x => x.story_title);
+  for (const [title, list] of orphans) groups.push({ title, sessions: list });
+  groups.sort((a, b) => (b.sessions[0]?.updated_at ?? 0) - (a.sessions[0]?.updated_at ?? 0));
+
+  return [
+    h('div.head', {}, h('h1', {}, 'プレーヤーと続き'), add),
+    h('div.panel', {},
+      h('label', { style: 'margin:0 0 10px' }, 'プロファイル', choose('profile', profile.id, profiles.map(p => [p.id, p.label]), { onchange: e => select(e.target.value) })),
+      h('div.row', {}, h('span.soft.clip', { style: 'flex:1' }, [profile.name, profile.persona].filter(Boolean).join(' / ') || '名前と人物像は未設定'),
+        h('button', { type: 'button', onclick: () => profileDialog(profile, select) }, '編集'),
+        button('削除', async () => {
+          if (!confirm(`プロファイル「${profile.label}」を削除しますか?元に戻せません。\n\nセッション ${profile.sessions} 件も、会話と記憶ごと消えます。物語は残ります。`)) return;
+          await api('DELETE', `/profiles/${profile.id}`); await render();
+        }, '.danger'))),
+    h('h2', {}, '物語ごとのセッション'),
+    groups.length ? groups.map(g => h('article.panel', {},
+      h('div.row', {}, h('h3', {}, g.title), !g.story && h('span.soft', {}, '物語は削除済み'),
+        g.story && button('新しく始める', async () => {
+          const { id } = await api('POST', `/profiles/${profile.id}/stories/${g.story.id}/sessions`);
+          location.hash = `#/session/${id}`;
+        }, '.push')),
+      g.sessions.length > 0 && h('ul.sessions', {}, g.sessions.map(s => h('li', {},
+        h('div.row', {}, h('strong', {}, s.title), h('span.soft', {}, `${date(s.updated_at)} / ${s.turns} ターン`),
+          h('a.button.push', { href: `#/session/${s.id}` }, '続きから'),
+          button('名前', async () => {
+            const title = prompt('セッションの名前', s.title);
+            if (title?.trim()) { await api('PUT', `/sessions/${s.id}`, { title }); await render(); }
+          }, '.plain'),
+          button('削除', async () => {
+            if (!confirm(`「${g.title} ${s.title}」を削除しますか?元に戻せません。\n\n${s.turns} ターンの会話と記憶が消えます。`)) return;
+            await api('DELETE', `/sessions/${s.id}`); await render();
+          }, '.plain.danger')),
+        h('p.soft.clip', {}, s.excerpt))))))
+      : h('p.empty', {}, 'まだ物語がありません。', h('a', { href: '#/stories' }, '物語を作る')),
+  ];
+}
+
+// 会話
+
+function prose(text, names) {
+  return h('div.prose', {}, lines(text).map(line => {
+    const name = names.find(n => line.startsWith(n) && /^\s*[「『]/.test(line.slice(n.length)));
+    return name ? h('p.line', {}, h('b', {}, name), line.slice(name.length).trim()) : h('p', {}, line);
+  }));
+}
+
+async function sessionPage(id, token) {
+  let session = await api('GET', `/sessions/${id}`);
+  let writing = false;
+  const names = [...session.story.characters].sort((a, b) => b.length - a.length);
+  const log = h('div', { ariaLive: 'polite' });
+  const draftKey = `message-${id}`;
+  const input = h('textarea', {
+    rows: 2, maxLength: 4000, required: true, ariaLabel: '台詞や行動', placeholder: '台詞や行動を自由に書く',
+    value: sessionStorage.getItem(draftKey) ?? '',
+    oninput: () => sessionStorage.setItem(draftKey, input.value),
+    onkeydown: e => {
+      if (e.key === 'Enter' && (e.ctrlKey || e.metaKey) && !e.isComposing) { e.preventDefault(); form.requestSubmit(); }
+    },
+  });
+  const sendButton = h('button.main', {}, '送る');
+  const setInput = text => { input.value = text; sessionStorage.setItem(draftKey, text); };
+
+  const mine = text => h('div.mine', {}, text);
+  function draw() {
+    const last = session.turns.at(-1).n;
+    log.replaceChildren(...session.turns.map(t => h('section.turn', {},
+      t.player && mine(t.player), prose(t.reply, names),
+      h('div.tools', {},
+        t.n === last && t.n > 0 && h('button.plain', { type: 'button', disabled: writing, onclick: () => write(t.player, true) }, '返事を作り直す'),
+        t.n < last && h('button.plain', { type: 'button', disabled: writing, onclick: action(() => rewind(t.n)) }, 'ここまで戻る')))));
+  }
+
+  async function rewind(to) {
+    const last = session.turns.at(-1).n;
+    if (!confirm(`ここまで戻りますか?元に戻せません。\n\nこの後の ${last - to} ターンの会話と、その間の記憶が消えます。`)) return;
+    const next = session.turns.find(t => t.n === to + 1).player;
+    await api('POST', `/sessions/${id}/rewind`, { to });
+    session = await api('GET', `/sessions/${id}`);
+    if (!input.value.trim()) setInput(next);
+    draw();
+    input.focus();
+  }
+
+  const atBottom = () => innerHeight + scrollY > document.documentElement.scrollHeight - 160;
+  const toBottom = () => scrollTo({ top: document.documentElement.scrollHeight });
+
+  async function write(player, again) {
+    if (writing) return;
+    writing = true;
+    sendButton.disabled = true;
+    draw();
+    if (again) log.lastElementChild.remove();
+    const waiting = h('p.waiting', {}, '続きを書いています…');
+    let body = waiting;
+    const live = h('section.turn', {}, mine(player), body);
+    log.append(live);
+    if (!again) setInput('');
+    toBottom();
+    let failure = '接続が途中で切れました。画面を読み込み直してください。';
+    try {
+      const response = await fetch(`/api/sessions/${id}/turns`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ player, again }),
+      });
+      if (!response.ok) throw new Error((await response.json()).error);
+      let text = '', buffer = '';
+      const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += value;
+        const parts = buffer.split('\n');
+        buffer = parts.pop();
+        for (const part of parts) {
+          const event = JSON.parse(part);
+          if (event.error) failure = event.error;
+          if (event.done) failure = '';
+          if (event.text) text += event.text;
+        }
+        if (text) {
+          const follow = atBottom();
+          const next = prose(text, names);
+          body.replaceWith(next);
+          body = next;
+          if (follow) toBottom();
+        }
+      }
+    } catch (error) { failure = error.message || failure; }
+    writing = false;
+    sendButton.disabled = false;
+    if (failure) {
+      say(failure);
+      if (!again && !input.value.trim()) setInput(player);
+    }
+    try { session = await api('GET', `/sessions/${id}`); } catch (error) { say(error.message); }
+    // 接続だけが切れて、返事は保存されていた場合
+    if (failure && !again && session.turns.at(-1).player === player && input.value === player) setInput('');
+    if (token === page) draw();
+  }
+
+  const form = h('form', { onsubmit: event => {
+    event.preventDefault();
+    if (input.value.trim()) write(input.value.trim(), false);
+  } }, input, sendButton);
+  draw();
+  requestAnimationFrame(() => { toBottom(); input.focus({ preventScroll: true }); });
+  return [
+    h('div.head', {}, h('div', {}, h('h1', {}, session.story.title), h('p.soft', {}, `${session.title} / ${session.player}`)),
+      h('button', { type: 'button', onclick: action(() => openMemory(id)) }, '記憶')),
+    log,
+    h('div.compose', {}, form, h('p.soft', {}, `Ctrl+Enter で送信。設定、記憶、会話は ${session.llm} に送られます。`)),
+  ];
+}
+
+async function openMemory(id) {
+  if (!confirm('登場人物の秘密や、この先の展開が見えることがあります。開きますか?')) return;
+  const box = h('dialog', { onclose: () => { clearInterval(timer); box.remove(); } });
+  let editing = false;
+  const path = `/sessions/${id}`;
+
+  function factForm(memory, fact, holder) {
+    editing = true;
+    const people = [...new Set(['プレーヤー', ...memory.characters, ...(fact?.knowers ?? [])])];
+    const close = () => { editing = false; return refresh(); };
+    holder.replaceChildren(h('form', { onsubmit: action(async event => {
+      const data = new FormData(event.target);
+      await api(fact ? 'PUT' : 'POST', `${path}/facts${fact ? '/' + fact.id : ''}`, { content: data.get('content'), knowers: data.getAll('knowers') });
+      await close();
+    }) },
+      field('内容', 'content', fact?.content, { required: true, maxLength: 500 }),
+      h('div.row', { style: 'margin:8px 0' }, h('span.soft', {}, '知っている人物'), people.map(name => h('label', { style: 'margin:0;font-weight:400' },
+        h('input', { type: 'checkbox', name: 'knowers', value: name, checked: fact?.knowers.includes(name) ?? false, style: 'width:auto;margin:0 4px 0 0' }), name))),
+      h('div.row', {}, h('button.main', {}, '保存する'), h('button', { type: 'button', onclick: close }, 'やめる'))));
+  }
+
+  async function refresh() {
+    const m = await api('GET', `${path}/memory`);
+    if (editing || !box.isConnected) return;
+    const top = box.scrollTop;
+    const summary = h('textarea', { rows: 4, name: 'text', value: m.summary, ariaLabel: 'あらすじ', oninput: () => { editing = true; saveSummary.hidden = false; } });
+    const saveSummary = button('あらすじを保存する', async () => {
+      await api('PUT', `${path}/summary`, { text: summary.value }); editing = false; await refresh();
+    });
+    saveSummary.hidden = true;
+    const extra = h('div');
+    box.replaceChildren(
+      h('div.row', {}, h('h2', { style: 'margin:0' }, '記憶'), h('button.push', { type: 'button', onclick: () => box.close() }, '閉じる')),
+      h('div.row', { style: 'margin:8px 0' },
+        h('span', { className: m.busy ? 'waiting' : 'soft' }, m.busy ? '会話を読み直しています…' : m.pending ? `まだ読み直していない会話: ${m.pending} ターン(返事には使われます)` : '最新の会話まで読み直しています。'),
+        !m.busy && m.pending > 0 && button('今すぐ読み直す', async () => { await api('POST', `${path}/memory/update`); await refresh(); })),
+      ...(m.error ? [h('p.bad', {}, `前回の更新に失敗しました。次の機会にやり直します。${m.error}`)] : []),
+      h('h2', {}, 'あらすじ'), h('p.soft', {}, m.summary ? '古い会話をまとめたものです。' : '会話が長くなると、古い部分がここにまとまります。'), summary, saveSummary,
+      h('h2', {}, `事実 ${m.facts.length} 件`),
+      ...m.facts.toReversed().map(f => {
+        const holder = h('div.fact', {}, h('p', {}, f.content), h('div.row', {},
+          h('span.soft', {}, `知っている人物: ${f.knowers.join('、') || 'なし'} / ターン ${f.turn}${f.manual ? ' / 手で修正' : ''}`),
+          h('button.plain.push', { type: 'button', onclick: () => factForm(m, f, holder) }, '直す'),
+          button('消す', async () => { await api('DELETE', `${path}/facts/${f.id}`); await refresh(); }, '.plain.danger')));
+        return holder;
+      }),
+      extra, h('button', { type: 'button', onclick: event => { event.currentTarget.hidden = true; factForm(m, null, extra); } }, '事実を加える'),
+      ...(m.plot.length ? [h('h2', {}, '展開'), h('ol.plot', {}, m.plot.map(p => h('li' + (p.done ? '.done' : ''), {}, p.text)))] : []));
+    box.scrollTop = top;
+  }
+  document.body.append(box);
+  const timer = setInterval(() => refresh().catch(() => {}), 3000);
+  try { await refresh(); box.showModal(); } catch (error) { box.dispatchEvent(new Event('close')); throw error; }
+}
+
+// 画面の切り替え
+
+let page = 0;
+async function render() {
+  const token = ++page;
+  const [, kind = 'play', id] = (location.hash || '#/play').split('/');
+  document.querySelectorAll('dialog').forEach(d => d.close());
+  document.querySelectorAll('[data-nav]').forEach(a => a.classList.toggle('on', a.dataset.nav === kind || (kind === 'session' && a.dataset.nav === 'play')));
+  let content;
+  try {
+    content = kind === 'stories' ? await (id ? storyPage(id) : storiesPage())
+      : kind === 'session' ? await sessionPage(Number(id), token) : await playPage();
+  } catch (error) { content = [h('p.empty', {}, error.message)]; }
+  if (token !== page) return;
+  document.body.classList.toggle('chatting', kind === 'session');
+  main.replaceChildren(...content.flat());
+}
+addEventListener('hashchange', () => { scrollTo(0, 0); render(); });
+render();

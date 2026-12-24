@@ -1,0 +1,309 @@
+"""SQLite への保存。
+
+記憶は「どのターンの時点で生まれ、どのターンで変わったか」を持つ。
+view(at=n) は n ターン目が終わった時点の状態を返し、rewind(n) はそこまで実際に戻す。
+"""
+
+import json
+import sqlite3
+import time
+from contextlib import contextmanager
+from pathlib import Path
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS stories (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, data TEXT NOT NULL, updated_at REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS profiles (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, data TEXT NOT NULL, updated_at REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS sessions (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  profile_id INTEGER NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,
+  story_id INTEGER REFERENCES stories(id) ON DELETE SET NULL,
+  title TEXT NOT NULL, story TEXT NOT NULL, profile TEXT NOT NULL,
+  epoch INTEGER NOT NULL DEFAULT 0, memory_error TEXT NOT NULL DEFAULT '',
+  updated_at REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS turns (
+  session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  n INTEGER NOT NULL, player TEXT NOT NULL, reply TEXT NOT NULL,
+  PRIMARY KEY (session_id, n));
+CREATE TABLE IF NOT EXISTS facts (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  content TEXT NOT NULL, knowers TEXT NOT NULL, manual INTEGER NOT NULL DEFAULT 0,
+  turn INTEGER NOT NULL, ended INTEGER);
+CREATE INDEX IF NOT EXISTS facts_session ON facts(session_id);
+CREATE TABLE IF NOT EXISTS summaries (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  text TEXT NOT NULL, through INTEGER NOT NULL, turn INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS memory_runs (
+  session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  through INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS beats (
+  session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  beat INTEGER NOT NULL, turn INTEGER NOT NULL, PRIMARY KEY (session_id, beat));
+"""
+
+
+class NotFound(Exception):
+    pass
+
+
+class Conflict(Exception):
+    pass
+
+
+def _dump(value) -> str:
+    return json.dumps(value, ensure_ascii=False)
+
+
+class Store:
+    def __init__(self, path: Path):
+        self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with self._open() as db:
+            db.execute("PRAGMA journal_mode = WAL")
+        with self._open() as db:
+            for statement in SCHEMA.split(";"):
+                db.execute(statement)
+
+    @contextmanager
+    def _open(self, write: bool = False):
+        db = sqlite3.connect(self.path, timeout=10, isolation_level=None)
+        try:
+            db.row_factory = sqlite3.Row
+            db.execute("PRAGMA foreign_keys = ON")
+            if write:
+                db.execute("BEGIN IMMEDIATE")
+            yield db
+            if write:
+                db.execute("COMMIT")
+        except BaseException:
+            if db.in_transaction:
+                db.execute("ROLLBACK")
+            raise
+        finally:
+            db.close()
+
+    # 物語とプロファイル
+
+    def _list(self, table: str, owner: str) -> list[dict]:
+        with self._open() as db:
+            rows = db.execute(
+                f"SELECT t.*, (SELECT count(*) FROM sessions s WHERE s.{owner} = t.id) AS sessions "
+                f"FROM {table} t ORDER BY t.updated_at DESC, t.id DESC").fetchall()
+        return [{"id": r["id"], "sessions": r["sessions"], **json.loads(r["data"])} for r in rows]
+
+    def _save(self, table: str, data: dict, id: int | None) -> int:
+        with self._open(write=True) as db:
+            if id is None:
+                return db.execute(f"INSERT INTO {table} (data, updated_at) VALUES (?, ?)",
+                                  (_dump(data), time.time())).lastrowid
+            if not db.execute(f"UPDATE {table} SET data = ?, updated_at = ? WHERE id = ?",
+                              (_dump(data), time.time(), id)).rowcount:
+                raise NotFound
+            return id
+
+    def _delete(self, table: str, id: int) -> None:
+        with self._open(write=True) as db:
+            if not db.execute(f"DELETE FROM {table} WHERE id = ?", (id,)).rowcount:
+                raise NotFound
+
+    def stories(self):
+        return self._list("stories", "story_id")
+
+    def profiles(self):
+        return self._list("profiles", "profile_id")
+
+    def save_story(self, data, id=None):
+        return self._save("stories", data, id)
+
+    def save_profile(self, data, id=None):
+        return self._save("profiles", data, id)
+
+    def delete_story(self, id):
+        self._delete("stories", id)
+
+    def delete_profile(self, id):
+        self._delete("profiles", id)
+
+    def delete_session(self, id):
+        self._delete("sessions", id)
+
+    # セッション
+
+    def sessions(self, profile_id: int) -> list[dict]:
+        with self._open() as db:
+            rows = db.execute(
+                """SELECT s.id, s.story_id, s.title, s.updated_at, json_extract(s.story, '$.title') AS story_title,
+                     (SELECT max(n) FROM turns WHERE session_id = s.id) AS turns,
+                     coalesce((SELECT text FROM summaries WHERE session_id = s.id ORDER BY id DESC LIMIT 1),
+                              (SELECT reply FROM turns WHERE session_id = s.id ORDER BY n DESC LIMIT 1)) AS excerpt
+                   FROM sessions s WHERE profile_id = ? ORDER BY s.updated_at DESC""", (profile_id,)).fetchall()
+        return [{**dict(r), "excerpt": r["excerpt"][:90]} for r in rows]
+
+    def start(self, profile_id: int, story_id: int) -> int:
+        with self._open(write=True) as db:
+            story = db.execute("SELECT data FROM stories WHERE id = ?", (story_id,)).fetchone()
+            profile = db.execute("SELECT data FROM profiles WHERE id = ?", (profile_id,)).fetchone()
+            if not story or not profile:
+                raise NotFound
+            count = db.execute("SELECT count(*) FROM sessions WHERE story_id = ? AND profile_id = ?",
+                               (story_id, profile_id)).fetchone()[0]
+            data = json.loads(story["data"])
+            id = db.execute(
+                "INSERT INTO sessions (profile_id, story_id, title, story, profile, updated_at) VALUES (?,?,?,?,?,?)",
+                (profile_id, story_id, f"{count + 1}回目", story["data"], profile["data"], time.time())).lastrowid
+            db.execute("INSERT INTO turns VALUES (?, 0, '', ?)", (id, data["opening"]))
+            for person in data["characters"]:
+                for secret in person["secrets"]:
+                    self._add_fact(db, id, secret, [person["name"]], 0)
+            return id
+
+    def rename(self, id: int, title: str) -> None:
+        with self._open(write=True) as db:
+            if not db.execute("UPDATE sessions SET title = ? WHERE id = ?", (title, id)).rowcount:
+                raise NotFound
+
+    def view(self, id: int, at: int | None = None) -> dict:
+        """at ターン目が終わった時点のセッション全体。"""
+        with self._open() as db:
+            db.execute("BEGIN")
+            session = db.execute("SELECT * FROM sessions WHERE id = ?", (id,)).fetchone()
+            if not session:
+                raise NotFound
+            last = db.execute("SELECT max(n) FROM turns WHERE session_id = ?", (id,)).fetchone()[0]
+            at = last if at is None else at
+            turns = db.execute("SELECT n, player, reply FROM turns WHERE session_id = ? AND n <= ? ORDER BY n",
+                               (id, at)).fetchall()
+            facts = db.execute(
+                "SELECT id, content, knowers, manual, turn FROM facts "
+                "WHERE session_id = ? AND turn <= ? AND (ended IS NULL OR ended > ?) ORDER BY turn, id",
+                (id, at, at)).fetchall()
+            summary = db.execute(
+                "SELECT text, through, turn FROM summaries WHERE session_id = ? AND turn <= ? ORDER BY id DESC LIMIT 1",
+                (id, at)).fetchone()
+            through = db.execute("SELECT max(through) FROM memory_runs WHERE session_id = ? AND through <= ?",
+                                 (id, at)).fetchone()[0]
+            beats = db.execute("SELECT beat FROM beats WHERE session_id = ? AND turn <= ? ORDER BY beat",
+                               (id, at)).fetchall()
+        return {
+            "id": id, "profile_id": session["profile_id"], "title": session["title"], "epoch": session["epoch"],
+            "memory_error": session["memory_error"],
+            "story": json.loads(session["story"]), "profile": json.loads(session["profile"]),
+            "last": at, "turns": [dict(t) for t in turns],
+            "facts": [{**dict(f), "knowers": json.loads(f["knowers"])} for f in facts],
+            "summary": dict(summary) if summary else {"text": "", "through": -1, "turn": 0},
+            "remembered": -1 if through is None else through,
+            "beats": [b["beat"] for b in beats],
+        }
+
+    def add_turn(self, id: int, n: int, epoch: int, player: str, reply: str) -> None:
+        """n ターン目として保存する。n 以降が既にあれば、そこまで戻してから置き換える。"""
+        with self._open(write=True) as db:
+            last = self._guard(db, id, epoch)
+            if n < 1 or n > last + 1:
+                raise Conflict
+            if n <= last:
+                self._rewind(db, id, n - 1)
+            db.execute("INSERT INTO turns VALUES (?,?,?,?)", (id, n, player, reply))
+            db.execute("UPDATE sessions SET updated_at = ? WHERE id = ?", (time.time(), id))
+
+    def rewind(self, id: int, to: int) -> None:
+        with self._open(write=True) as db:
+            last = self._guard(db, id)
+            if not 0 <= to < last:
+                raise Conflict
+            self._rewind(db, id, to)
+            db.execute("UPDATE sessions SET updated_at = ? WHERE id = ?", (time.time(), id))
+
+    @staticmethod
+    def _guard(db, id: int, epoch: int | None = None) -> int:
+        row = db.execute("SELECT epoch, (SELECT max(n) FROM turns WHERE session_id = s.id) AS last "
+                         "FROM sessions s WHERE id = ?", (id,)).fetchone()
+        if not row:
+            raise NotFound
+        if epoch is not None and row["epoch"] != epoch:
+            raise Conflict
+        return row["last"]
+
+    @staticmethod
+    def _rewind(db, id: int, to: int) -> None:
+        db.execute("DELETE FROM turns WHERE session_id = ? AND n > ?", (id, to))
+        db.execute("DELETE FROM facts WHERE session_id = ? AND turn > ?", (id, to))
+        db.execute("UPDATE facts SET ended = NULL WHERE session_id = ? AND ended > ?", (id, to))
+        db.execute("DELETE FROM summaries WHERE session_id = ? AND turn > ?", (id, to))
+        db.execute("DELETE FROM memory_runs WHERE session_id = ? AND through > ?", (id, to))
+        db.execute("DELETE FROM beats WHERE session_id = ? AND turn > ?", (id, to))
+        # 裏で動いている記憶の更新が、消えたターンの内容を書き込まないようにする
+        db.execute("UPDATE sessions SET epoch = epoch + 1, memory_error = '' WHERE id = ?", (id,))
+
+    # 記憶
+
+    @staticmethod
+    def _add_fact(db, id, content, knowers, turn, manual=False) -> None:
+        db.execute("INSERT INTO facts (session_id, content, knowers, manual, turn) VALUES (?,?,?,?,?)",
+                   (id, content, _dump(knowers), int(manual), turn))
+
+    def edit_fact(self, id: int, fact_id: int | None, content: str | None, knowers: list[str]) -> None:
+        """手での追加・修正・削除(content が None)。今のターンに結び付ける。"""
+        with self._open(write=True) as db:
+            last = self._guard(db, id)
+            if fact_id is not None and not db.execute(
+                    "UPDATE facts SET ended = ? WHERE id = ? AND session_id = ? AND ended IS NULL",
+                    (last, fact_id, id)).rowcount:
+                raise Conflict
+            if content is not None:
+                self._add_fact(db, id, content, knowers, last, manual=True)
+
+    def edit_summary(self, id: int, text: str) -> None:
+        with self._open(write=True) as db:
+            last = self._guard(db, id)
+            row = db.execute("SELECT through FROM summaries WHERE session_id = ? ORDER BY id DESC LIMIT 1",
+                             (id,)).fetchone()
+            db.execute("INSERT INTO summaries (session_id, text, through, turn) VALUES (?,?,?,?)",
+                       (id, text, row["through"] if row else -1, last))
+
+    def remember(self, id: int, epoch: int, through: int, facts, changed, learned, beats) -> None:
+        """through ターン目までを読んで得た記憶を加える。
+
+        facts: [(内容, 知っている人物)]、changed: [事実の id]、learned: {事実の id: 加わった人物}
+        """
+        with self._open(write=True) as db:
+            self._guard(db, id, epoch)
+            current = {r["id"]: r for r in db.execute(
+                "SELECT * FROM facts WHERE session_id = ? AND ended IS NULL", (id,))}
+            for fact_id in set(changed) | set(learned):
+                fact = current.get(fact_id)
+                ends = fact_id in changed
+                if not fact or (ends and fact["manual"]):
+                    continue  # 手で直した事実は AI に消させない
+                if ends:
+                    db.execute("UPDATE facts SET ended = ? WHERE id = ?", (max(through, fact["turn"]), fact_id))
+                    continue
+                known = json.loads(fact["knowers"])
+                more = [k for k in learned[fact_id] if k not in known]
+                if more:
+                    turn = max(through, fact["turn"])
+                    db.execute("UPDATE facts SET ended = ? WHERE id = ?", (turn, fact_id))
+                    self._add_fact(db, id, fact["content"], known + more, turn, fact["manual"])
+            for content, knowers in facts:
+                self._add_fact(db, id, content, knowers, through)
+            for beat in beats:
+                db.execute("INSERT OR IGNORE INTO beats VALUES (?,?,?)", (id, beat, through))
+            db.execute("INSERT INTO memory_runs VALUES (?,?)", (id, through))
+            db.execute("UPDATE sessions SET memory_error = '' WHERE id = ?", (id,))
+
+    def summarize(self, id: int, epoch: int, text: str, through: int, based_on: dict) -> None:
+        with self._open(write=True) as db:
+            self._guard(db, id, epoch)
+            latest = db.execute("SELECT text, through, turn FROM summaries WHERE session_id = ? "
+                                "ORDER BY id DESC LIMIT 1", (id,)).fetchone()
+            if latest and dict(latest) != based_on:
+                raise Conflict  # 要約している間に手で直された
+            db.execute("INSERT INTO summaries (session_id, text, through, turn) VALUES (?,?,?,?)",
+                       (id, text, through, max(through, based_on["turn"])))
+
+    def memory_failed(self, id: int, epoch: int, message: str) -> None:
+        with self._open(write=True) as db:
+            db.execute("UPDATE sessions SET memory_error = ? WHERE id = ? AND epoch = ?", (message, id, epoch))

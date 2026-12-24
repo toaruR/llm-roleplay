@@ -1,0 +1,103 @@
+:root {
+  color-scheme: light dark;
+  --bg: light-dark(#f3f5f4, #14191b);
+  --panel: light-dark(#ffffff, #1c2325);
+  --ink: light-dark(#1d2628, #dfe6e4);
+  --soft: light-dark(#5a686b, #93a3a3);
+  --line: light-dark(#d5dcda, #303a3c);
+  --accent: light-dark(#0f6b62, #6cc7b8);
+  --on-accent: light-dark(#ffffff, #0d1f1d);
+  --mine: light-dark(#e2edea, #22312f);
+  --bad: light-dark(#a8322a, #f0958b);
+  --story: "Yu Mincho", "Hiragino Mincho ProN", "Noto Serif JP", serif;
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--ink); font: 15px/1.7 "Yu Gothic UI", "Hiragino Sans", "Noto Sans JP", sans-serif; }
+a { color: var(--accent); }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+[hidden] { display: none !important; }
+
+.top { position: sticky; top: 0; z-index: 2; display: flex; gap: 24px; align-items: center; height: 52px; padding: 0 20px; background: var(--panel); border-bottom: 1px solid var(--line); }
+.brand { font-weight: 700; color: var(--ink); text-decoration: none; }
+.top nav { display: flex; gap: 4px; }
+.top nav a { padding: 5px 12px; border-radius: 6px; color: var(--soft); text-decoration: none; }
+.top nav a.on { color: var(--ink); background: var(--mine); }
+main { max-width: 860px; margin: 0 auto; padding: 28px 20px 60px; }
+h1 { margin: 0; font-size: 22px; line-height: 1.4; text-wrap: balance; }
+h2 { margin: 32px 0 10px; font-size: 16px; }
+p { margin: 0; }
+.soft { color: var(--soft); font-size: 13px; }
+.bad { color: var(--bad); }
+.head, .row { display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center; }
+.head { justify-content: space-between; margin-bottom: 18px; }
+.push { margin-left: auto; }
+
+button, .button { font: inherit; font-size: 14px; padding: 6px 14px; border: 1px solid var(--line); border-radius: 6px; background: var(--panel); color: var(--ink); cursor: pointer; text-decoration: none; }
+button:hover:not(:disabled), .button:hover { border-color: var(--accent); }
+button:disabled { opacity: .5; cursor: default; }
+button.main { background: var(--accent); border-color: var(--accent); color: var(--on-accent); font-weight: 600; }
+button.plain { padding: 3px 8px; border-color: transparent; background: none; color: var(--soft); font-size: 13px; }
+button.plain:hover:not(:disabled) { color: var(--ink); }
+button.danger:hover:not(:disabled) { color: var(--bad); border-color: var(--bad); }
+
+input, textarea, select { width: 100%; font: inherit; padding: 7px 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--panel); color: var(--ink); }
+textarea { resize: vertical; field-sizing: content; min-height: 2.7lh; max-height: 24lh; }
+label { display: block; margin-top: 14px; font-size: 14px; font-weight: 600; }
+label > :is(input, textarea, select) { margin-top: 3px; font-weight: 400; }
+label .soft { font-weight: 400; margin-left: 6px; }
+
+.panel { padding: 16px 18px; margin-bottom: 12px; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; }
+.panel h3 { margin: 0; font-size: 16px; }
+.clip { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
+.panel > .soft, .panel > .clip { margin: 4px 0 10px; }
+.sessions { margin: 12px 0 0; padding: 0; list-style: none; }
+.sessions li { padding: 10px 0; border-top: 1px solid var(--line); }
+.empty { padding: 28px 18px; text-align: center; color: var(--soft); border: 1px dashed var(--line); border-radius: 8px; }
+.rule { display: grid; grid-template-columns: 9rem 12rem 1fr auto; gap: 8px; margin-bottom: 8px; align-items: start; }
+.bar { position: sticky; bottom: 0; display: flex; gap: 10px; align-items: center; margin-top: 28px; padding: 12px 0; background: var(--bg); border-top: 1px solid var(--line); }
+
+.order { margin-top: 8px; }
+.order .row { flex-wrap: nowrap; }
+.order button { flex: none; }
+.person .order { padding: 10px 12px; background: var(--bg); border-radius: 6px; }
+.result { position: sticky; top: 60px; z-index: 1; border-color: var(--accent); }
+[inert] { opacity: .6; }
+label.changed > :is(input, textarea, select), .rule.changed > input { border-color: var(--accent); box-shadow: inset 3px 0 0 var(--accent); }
+
+/* 会話 */
+body.chatting main { max-width: 720px; padding-bottom: 0; }
+.turn { position: relative; }
+.prose { font: 17px/2 var(--story); overflow-wrap: anywhere; }
+.prose p { margin: 0 0 .5em; }
+.line { padding-left: 1em; text-indent: -1em; }
+.line b { font: 600 13px/1 "Yu Gothic UI", "Hiragino Sans", sans-serif; margin-right: .5em; color: var(--accent); }
+.mine { margin: 26px 0 22px 15%; padding: 10px 16px; background: var(--mine); border-radius: 8px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.tools { display: flex; justify-content: flex-end; min-height: 30px; }
+.tools button { opacity: .55; }
+.turn:hover .tools button, .tools button:focus-visible { opacity: 1; }
+.waiting { color: var(--soft); font-size: 14px; animation: breathe 1.8s ease-in-out infinite; }
+@keyframes breathe { 50% { opacity: .4; } }
+.compose { position: sticky; bottom: 0; padding: 12px 0 16px; background: var(--bg); border-top: 1px solid var(--line); }
+.compose form { display: flex; gap: 10px; align-items: flex-end; }
+.compose textarea { max-height: 9lh; }
+.compose .main { flex: none; }
+.compose .soft { margin-top: 4px; }
+
+dialog { width: min(640px, calc(100vw - 32px)); max-height: 86vh; padding: 22px 24px; border: 1px solid var(--line); border-radius: 10px; background: var(--bg); color: var(--ink); }
+dialog::backdrop { background: rgb(0 0 0 / .45); }
+dialog h2:first-of-type { margin-top: 0; }
+.fact { padding: 9px 0; border-top: 1px solid var(--line); }
+.plot { margin: 0; padding-left: 1.4em; }
+.plot .done { color: var(--soft); text-decoration: line-through; }
+
+#toast { position: fixed; left: 50%; bottom: 90px; z-index: 5; max-width: min(560px, 90vw); padding: 9px 16px; border-radius: 6px; background: var(--ink); color: var(--bg); transform: translateX(-50%); }
+#toast:empty { display: none; }
+
+@media (max-width: 640px) {
+  main { padding-inline: 16px; }
+  .top { gap: 12px; padding: 0 14px; }
+  .rule { grid-template-columns: 1fr 1fr; }
+  .rule input { grid-column: 1 / -1; }
+  .mine { margin-left: 6%; }
+}
+@media (prefers-reduced-motion: reduce) { .waiting { animation: none; } }

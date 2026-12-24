@@ -1,0 +1,392 @@
+import http.client
+import json
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+
+from roleplay import memory, prompt, stories
+from roleplay.llm import LLMError
+from roleplay.server import App, make_server
+from roleplay.store import Conflict, NotFound, Store
+
+STORY = {
+    "title": "雪の山小屋", "world": "吹雪", "opening": "暖炉の火が揺れる。", "player_role": "旅人", "mode": "must",
+    "plot": ["停電する", "扉が叩かれる", "客が消える"],
+    "characters": [
+        {"name": "ミオ", "voice": "短く話す", "secrets": ["ミオは合鍵を隠している"]},
+        {"name": "ガク", "voice": "語尾に、でさあ"}],
+    "rules": [{"target": "ミオ", "kind": "語り方の決まり", "text": "笑わない"}, {"target": "?", "kind": "?", "text": "魔法は無い"}],
+}
+EMPTY = {"facts": [], "changed": [], "learned": [], "beats": []}
+
+
+class FakeLLM:
+    name = "fake"
+
+    def __init__(self):
+        self.prompts, self.answers, self.error, self.hook = [], [], None, None
+
+    def stream(self, system, text, on_text):
+        self.prompts.append((system, text))
+        if self.hook:
+            self.hook()
+        if self.error:
+            raise self.error
+        on_text("返")
+        on_text("事")
+        return f"返事{len(self.prompts)}"
+
+    def ask_json(self, system, text, schema):
+        self.prompts.append((system, text))
+        if self.hook:
+            self.hook()
+        if self.error:
+            raise self.error
+        return self.answers.pop(0) if self.answers else (
+            {"summary": "要約"} if "summary" in schema["properties"] else EMPTY)
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.store, self.llm = Store(Path(folder.name) / "t.sqlite3"), FakeLLM()
+        self.story = self.store.save_story(stories.clean_story(STORY))
+        self.profile = self.store.save_profile(stories.clean_profile({"label": "控えめ版", "name": "リン"}))
+        self.id = self.store.start(self.profile, self.story)
+
+    def play(self, *messages, id=None):
+        id = id or self.id
+        for message in messages:
+            view = self.store.view(id)
+            self.store.add_turn(id, view["last"] + 1, view["epoch"], message, f"{message}への返事")
+
+    def remember(self, through, facts=(), changed=(), learned=None, beats=()):
+        self.store.remember(self.id, self.store.view(self.id)["epoch"], through, facts, changed, learned or {}, beats)
+
+    def contents(self, at=None):
+        return [f["content"] for f in self.store.view(self.id, at)["facts"]]
+
+    def fact(self, content):
+        return next(f for f in self.store.view(self.id)["facts"] if f["content"] == content)
+
+
+class StoreTest(Base):
+    def test_start_copies_settings_and_secrets(self):
+        self.store.save_story(stories.clean_story({**STORY, "title": "変更後"}), self.story)
+        self.store.save_profile(stories.clean_profile({"label": "x", "name": "別名"}), self.profile)
+        view = self.store.view(self.id)
+        self.assertEqual((view["story"]["title"], view["profile"]["name"]), ("雪の山小屋", "リン"))
+        self.assertEqual(view["facts"][0]["knowers"], ["ミオ"])
+        self.assertEqual(view["turns"], [{"n": 0, "player": "", "reply": "暖炉の火が揺れる。"}])
+
+    def test_rewind_restores_memory_at_that_turn(self):
+        self.play("1", "2", "3")
+        self.remember(2, [("鍵は机の上", ["ミオ"]), ("雪が降る", ["ガク"])], beats=[0])
+        self.play("4", "5")
+        self.remember(5, [("鍵は鞄の中", ["ミオ"])], changed=[self.fact("鍵は机の上")["id"]],
+                      learned={self.fact("雪が降る")["id"]: ["ミオ"]}, beats=[1])
+        self.assertEqual(self.fact("雪が降る")["knowers"], ["ガク", "ミオ"])
+        self.assertNotIn("鍵は机の上", self.contents())
+        before = self.store.view(self.id, 4)
+        self.store.rewind(self.id, 4)
+        after = self.store.view(self.id)
+        for key in ("turns", "facts", "beats", "remembered", "summary"):
+            self.assertEqual(before[key], after[key], key)
+        self.assertEqual(self.fact("雪が降る")["knowers"], ["ガク"])
+        self.assertIn("鍵は机の上", self.contents())
+        self.assertEqual((after["beats"], after["remembered"]), ([0], 2))
+        self.store.rewind(self.id, 0)
+        self.assertEqual(self.contents(), ["ミオは合鍵を隠している"])
+
+    def test_manual_edits_follow_rewind_and_survive_ai(self):
+        self.play("1")
+        self.remember(1, [("鍵は赤い", [])])
+        self.play("2")
+        self.store.edit_fact(self.id, self.fact("鍵は赤い")["id"], "鍵は青い", ["ガク"])
+        self.play("3")
+        blue = self.fact("鍵は青い")["id"]
+        self.remember(3, changed=[blue])
+        self.assertIn("鍵は青い", self.contents())
+        self.remember(3, learned={blue: ["ミオ"]})
+        self.assertEqual((self.fact("鍵は青い")["knowers"], self.fact("鍵は青い")["manual"]), (["ガク", "ミオ"], 1))
+        self.store.edit_fact(self.id, self.fact("鍵は青い")["id"], None, [])
+        self.assertNotIn("鍵は青い", self.contents())
+        self.store.rewind(self.id, 2)
+        self.assertEqual(self.fact("鍵は青い")["knowers"], ["ガク"])
+        self.store.rewind(self.id, 1)
+        self.assertIn("鍵は赤い", self.contents())
+        self.assertNotIn("鍵は青い", self.contents())
+
+    def test_summary_versions_follow_rewind(self):
+        self.play(*"12345678")
+        none = self.store.view(self.id)["summary"]
+        self.store.summarize(self.id, 0, "古い", 3, none)
+        self.store.edit_summary(self.id, "手直し")
+        edited = self.store.view(self.id)["summary"]
+        self.assertEqual(edited, {"text": "手直し", "through": 3, "turn": 8})
+        with self.assertRaises(Conflict):
+            self.store.summarize(self.id, 0, "上書き", 5, none)
+        self.store.summarize(self.id, 0, "手直しを含む", 5, edited)
+        self.store.rewind(self.id, 6)  # 8ターン目の手直しは、それを含む要約ごと消える
+        self.assertEqual(self.store.view(self.id)["summary"]["text"], "古い")
+        self.store.rewind(self.id, 2)
+        self.assertEqual(self.store.view(self.id)["summary"]["through"], -1)
+
+    def test_old_work_cannot_write_after_rewind(self):
+        self.play("1", "2")
+        epoch = self.store.view(self.id)["epoch"]
+        self.store.rewind(self.id, 1)
+        with self.assertRaises(Conflict):
+            self.store.remember(self.id, epoch, 2, [("消えた話", [])], [], {}, [])
+        with self.assertRaises(Conflict):
+            self.store.add_turn(self.id, 2, epoch, "x", "y")
+
+    def test_sessions_are_separate_and_deletes_cascade(self):
+        other_profile = self.store.save_profile(stories.clean_profile({"label": "別"}))
+        other = self.store.start(other_profile, self.story)
+        self.play("秘密の約束")
+        self.remember(1, [("約束した", [])])
+        self.assertEqual(len(self.store.view(other)["turns"]), 1)
+        self.assertNotIn("約束した", [f["content"] for f in self.store.view(other)["facts"]])
+        self.assertEqual(self.store.stories()[0]["sessions"], 2)
+        self.store.delete_story(self.story)
+        self.play("続き")
+        self.assertIsNone(self.store.sessions(self.profile)[0]["story_id"])
+        self.store.delete_profile(self.profile)
+        with self.assertRaises(NotFound):
+            self.store.view(self.id)
+        with self.store._open() as db:
+            rows = [db.execute(f"SELECT count(*) FROM {t} WHERE session_id = ?", (self.id,)).fetchone()[0]
+                    for t in ("turns", "facts", "memory_runs")]
+        self.assertEqual(rows, [0, 0, 0])
+        self.store.view(other)
+
+
+class PromptTest(Base):
+    def test_contains_settings_knowledge_and_plot_state(self):
+        self.play("鍵を置く")
+        self.remember(1, [("リンは鍵を置いた", ["プレーヤー", "ガク"])], beats=[0])
+        view = self.store.view(self.id)
+        system, text = prompt.system_prompt(view), prompt.turn_prompt(view, "寝る")
+        for part in ("旅人", "リン", "[ミオ / 語り方の決まり] 笑わない", "[物語全体 / 世界のルール] 魔法は無い"):
+            self.assertIn(part, system)
+        self.assertNotIn("控えめ版", system + text)
+        for part in ("[済み] 停電する", "[まだ] 扉が叩かれる", "リンは鍵を置いた [知っている人物: プレーヤー、ガク]",
+                     "ミオは合鍵を隠している [知っている人物: ミオ]", "鍵を置くへの返事", "寝る"):
+            self.assertIn(part, text)
+
+    def test_seed_mode_hides_plot(self):
+        id = self.store.start(self.profile, self.store.save_story(stories.clean_story({**STORY, "mode": "seed"})))
+        self.assertNotIn("停電", prompt.turn_prompt(self.store.view(id), "x"))
+
+    def test_finds_old_turns_behind_the_summary(self):
+        self.play("赤い鍵を井戸に落とした", *[f"雑談{i}をする" for i in range(12)])
+        self.store.summarize(self.id, 0, "いろいろあった", 9, self.store.view(self.id)["summary"])
+        text = prompt.turn_prompt(self.store.view(self.id), "井戸のことを聞く")
+        self.assertIn("赤い鍵を井戸に落とした", text.split("# 直近の会話")[0])
+        self.assertNotIn("雑談5をする", text.split("# 直近の会話")[1])
+
+    def test_shrinks_search_then_old_turns_but_keeps_facts(self):
+        self.play("鍵" * 3000, *["長話" * 2000 for _ in range(14)])
+        self.remember(3, [("大事な事実", [])])
+        self.store.summarize(self.id, 0, "要約", 1, self.store.view(self.id)["summary"])
+        text = prompt.turn_prompt(self.store.view(self.id), "鍵鍵の話")
+        self.assertLess(len(text), prompt.PROMPT_CHARS)
+        self.assertIn("大事な事実", text)
+        self.assertNotIn("関係しそうな過去の会話", text)
+        self.assertIn("[ターン15]", text)
+
+
+class MemoryTest(Base):
+    def test_extracts_every_interval_and_maps_names(self):
+        self.play("1")
+        memory.update(self.store, self.llm, self.id)
+        self.assertEqual(self.llm.prompts, [])
+        self.play("2")
+        secret = self.fact("ミオは合鍵を隠している")["id"]
+        self.llm.answers = [{"facts": [{"content": "鍵は赤い", "knowers": ["リン", "ガク", "ガク"]}],
+                             "changed": [9999], "learned": [{"id": secret, "knowers": ["リン"]}], "beats": [1, 3, 9]}]
+        memory.update(self.store, self.llm, self.id)
+        self.assertEqual(self.fact("鍵は赤い")["knowers"], ["プレーヤー", "ガク"])
+        self.assertEqual(self.fact("ミオは合鍵を隠している")["knowers"], ["ミオ", "プレーヤー"])
+        view = self.store.view(self.id)
+        self.assertEqual((view["beats"], view["remembered"]), ([0], 2))  # 3番目は順番待ち
+
+    def test_failure_is_kept_and_retried(self):
+        keeper = memory.Keeper(self.store, self.llm)
+        keeper._running[self.id] = False
+        self.play("1", "2")
+        self.llm.error = LLMError("だめ")
+        keeper._work(self.id, False)
+        self.assertEqual(self.store.view(self.id)["memory_error"], "だめ")
+        self.assertFalse(keeper.busy(self.id))
+        self.llm.error = None
+        self.play(*[str(i) for i in range(3, 16)])
+        memory.update(self.store, self.llm, self.id)
+        view = self.store.view(self.id)
+        self.assertEqual((view["remembered"], view["memory_error"]), (15, ""))
+        self.assertEqual(len(self.llm.prompts), 3)  # 失敗1回 + 10ターンと残り
+
+    def test_summarizes_only_old_and_extracted_turns(self):
+        self.play(*["長" * 600 for _ in range(12)])
+        memory.update(self.store, self.llm, self.id)
+        view = self.store.view(self.id)
+        self.assertEqual((view["summary"]["text"], view["summary"]["through"]), ("要約", 4))
+        self.assertEqual(prompt.recent_turns(view)[0]["n"], 5)
+
+    def test_rewind_during_update_discards_result(self):
+        self.play("1", "2", "3")
+        self.llm.hook = lambda: self.store.rewind(self.id, 1)
+        self.llm.answers = [{**EMPTY, "facts": [{"content": "消えた話", "knowers": []}]}]
+        with self.assertRaises(Conflict):
+            memory.update(self.store, self.llm, self.id)
+        self.assertNotIn("消えた話", self.contents())
+
+
+class StoryTest(unittest.TestCase):
+    def test_invalid_input_is_refused(self):
+        for bad in ({"title": ""}, {"opening": " "}, {"characters": [{"name": ""}]}, {"characters": ["x"]},
+                    {"characters": [{"name": "ミオ"}, {"name": "ミオ"}]}, {"characters": [{"name": "プレーヤー"}]},
+                    {"title": 3}, {"plot": "x"}, {"world": "あ" * 9000}):
+            with self.subTest(bad), self.assertRaises(stories.Invalid):
+                stories.clean_story({**STORY, **bad})
+
+
+class ReviseTest(unittest.TestCase):
+    def setUp(self):
+        self.llm, self.story = FakeLLM(), stories.clean_story(STORY)
+
+    def revise(self, answer, **options):
+        self.llm.answers = [{"note": "直した", **answer}]
+        return stories.revise(self.llm, STORY, "注文", **options)["story"]
+
+    def whole(self, **answer):
+        return self.revise({"fields": {}, "characters": [], "add": [], "remove": [], **answer})
+
+    def test_whole_changes_only_what_was_returned(self):
+        self.assertEqual(self.whole(), self.story)
+        after = self.whole(fields={"world": "南の島"}, characters=[{"number": 1, "name": "ミオル", "voice": "俺"}])
+        self.assertEqual((after["world"], after["opening"], after["plot"]),
+                         ("南の島", self.story["opening"], self.story["plot"]))
+        self.assertEqual(after["characters"][0], {**self.story["characters"][0], "name": "ミオル", "voice": "俺"})
+        self.assertEqual(after["characters"][1], self.story["characters"][1])
+        self.assertEqual(after["rules"][0]["target"], "ミオル")
+
+    def test_whole_adds_and_removes_people_with_their_rules(self):
+        after = self.whole(remove=[1], add=[{"name": "ソウジ", "secrets": []}])
+        self.assertEqual([p["name"] for p in after["characters"]], ["ガク", "ソウジ"])
+        self.assertEqual([r["text"] for r in after["rules"]], ["魔法は無い"])
+
+    def test_one_person_cannot_change_anything_else(self):
+        after = self.revise({"change": {"voice": "老獪", "name": "別人", "world": "x"}}, number=2)
+        self.assertEqual(after["characters"][1], {**self.story["characters"][1], "voice": "老獪"})
+        self.assertEqual({**after, "characters": 0}, {**self.story, "characters": 0})
+        self.assertEqual(after["characters"][0], self.story["characters"][0])
+        self.assertIn("2: ガク", self.llm.prompts[-1][1])
+
+    def test_bad_target_and_unusable_answer(self):
+        for number in (0, 3):
+            with self.assertRaises(stories.Invalid):
+                stories.revise(self.llm, STORY, "注文", number)
+        self.assertEqual(self.llm.prompts, [])
+        with self.assertRaises(LLMError):
+            self.whole(characters=[{"number": 1, "name": "ガク"}])
+
+
+class ServerTest(Base):
+    def setUp(self):
+        super().setUp()
+        self.app = App(self.store, self.llm)
+        self.app.keeper.request = lambda *_, **__: None
+        self.server = make_server(self.app, 0)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+
+    def call(self, method, path, body=None, **headers):
+        connection = http.client.HTTPConnection("127.0.0.1", self.server.server_address[1], timeout=10)
+        headers = {k.replace("_", "-"): v for k, v in headers.items()}
+        if body is not None:
+            headers.setdefault("Content-Type", "application/json")
+        connection.request(method, path, None if body is None else json.dumps(body), headers)
+        response = connection.getresponse()
+        text = response.read().decode()
+        connection.close()
+        return response.status, text
+
+    def turn(self, **body):
+        status, text = self.call("POST", f"/api/sessions/{self.id}/turns", body)
+        self.assertEqual(status, 200, text)
+        return [json.loads(line) for line in text.splitlines()]
+
+    def replies(self):
+        return [(t["player"], t["reply"]) for t in self.store.view(self.id)["turns"][1:]]
+
+    def test_turn_streams_and_saves(self):
+        self.assertEqual(self.turn(player="やあ"), [{"text": "返"}, {"text": "事"}, {"done": True}])
+        self.assertEqual(self.replies(), [("やあ", "返事1")])
+
+    def test_again_replaces_only_on_success(self):
+        self.play("1", "2")
+        self.remember(2, [("二回目の話", [])])
+        self.llm.error = LLMError("混雑")
+        self.assertEqual(self.turn(again=True), [{"error": "混雑"}])
+        self.assertEqual(self.replies()[1], ("2", "2への返事"))
+        self.assertEqual(self.turn(player="新規"), [{"error": "混雑"}])
+        self.assertEqual(len(self.replies()), 2)
+        self.llm.error = None
+        self.turn(again=True)
+        self.assertEqual(self.replies()[1], ("2", "返事3"))
+        self.assertNotIn("二回目の話", self.llm.prompts[-1][1])
+        self.assertNotIn("二回目の話", self.contents())
+
+    def test_overlapping_work_is_refused(self):
+        inside = []
+        self.llm.hook = lambda: (setattr(self.llm, "hook", None),
+                                 inside.append(self.call("POST", f"/api/sessions/{self.id}/rewind", {"to": 0})[0]),
+                                 inside.append(self.turn(player="割り込み")))
+        self.turn(player="先")
+        self.assertEqual(inside[0], 409)
+        self.assertIn("error", inside[1][0])
+        self.assertEqual([p for p, _ in self.replies()], ["先"])
+
+    def test_management_and_memory_api(self):
+        status, text = self.call("POST", "/api/stories", STORY)
+        story = json.loads(text)["id"]
+        status, text = self.call("POST", f"/api/profiles/{self.profile}/stories/{story}/sessions", {})
+        id = json.loads(text)["id"]
+        self.assertEqual(self.call("PUT", f"/api/sessions/{id}", {"title": "夜の回"})[0], 200)
+        titles = [s["title"] for s in json.loads(self.call("GET", f"/api/profiles/{self.profile}/sessions")[1])]
+        self.assertCountEqual(titles, ["1回目", "夜の回"])
+        self.assertEqual(self.call("POST", f"/api/sessions/{id}/facts", {"content": "足した", "knowers": ["ガク"]})[0], 200)
+        data = json.loads(self.call("GET", f"/api/sessions/{id}/memory")[1])
+        self.assertEqual(data["facts"][-1]["content"], "足した")
+        self.assertEqual(self.call("DELETE", f"/api/sessions/{id}/facts/{data['facts'][-1]['id']}")[0], 200)
+        self.assertEqual(self.call("PUT", f"/api/sessions/{id}/summary", {"text": "書いた"})[0], 200)
+        self.assertEqual(self.call("DELETE", f"/api/sessions/{id}")[0], 200)
+        self.assertEqual(self.call("GET", f"/api/sessions/{id}")[0], 404)
+
+    def test_revise_api_does_not_save(self):
+        self.llm.answers = [{"change": {"voice": "老獪"}, "note": "直した"}]
+        status, text = self.call("POST", "/api/stories/revise", {"story": STORY, "request": "老獪に", "number": 1})
+        self.assertEqual((status, json.loads(text)["story"]["characters"][0]["voice"]), (200, "老獪"))
+        self.assertEqual(self.store.stories()[0]["characters"][0]["voice"], "短く話す")
+        for bad in ({"request": ""}, {"number": "1"}, {"number": True}, {"number": 9}, {"story": None}):
+            body = {"story": STORY, "request": "x", "number": 1, **bad}
+            self.assertEqual(self.call("POST", "/api/stories/revise", body)[0], 400, bad)
+
+    def test_bad_requests(self):
+        self.assertEqual(self.call("GET", "/")[0], 200)
+        self.assertEqual(self.call("GET", "/../roleplay/llm.py")[0], 404)
+        self.assertEqual(self.call("GET", "/api/stories", Host="evil.example")[0], 403)
+        self.assertEqual(self.call("POST", "/api/stories", STORY, Origin="https://evil.example")[0], 403)
+        self.assertEqual(self.call("POST", "/api/stories", STORY, Content_Type="text/plain")[0], 400)
+        self.assertEqual(self.call("POST", f"/api/sessions/{self.id}/turns", {"player": " "})[0], 400)
+        self.assertEqual(self.call("POST", f"/api/sessions/{self.id}/rewind", {"to": 0})[0], 409)
+        self.assertEqual(self.call("POST", "/api/sessions/999/turns", {"player": "x"})[0], 404)
+
+
+if __name__ == "__main__":
+    unittest.main()
