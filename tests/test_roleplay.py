@@ -1,11 +1,12 @@
 import http.client
 import json
+import re
 import tempfile
 import threading
 import unittest
 from pathlib import Path
 
-from roleplay import memory, prompt, stories
+from roleplay import memory, people, prompt, stories
 from roleplay.llm import LLMError
 from roleplay.server import App, make_server
 from roleplay.store import Conflict, NotFound, Store
@@ -264,6 +265,48 @@ class StoryTest(unittest.TestCase):
                     {"title": 3}, {"plot": "x"}, {"world": "あ" * 9000}):
             with self.subTest(bad), self.assertRaises(stories.Invalid):
                 stories.clean_story({**STORY, **bad})
+
+
+class PeopleTest(Base):
+    PEOPLE = [{"name": "久住 冬彦", "alias": "小屋番の男"}, {"name": "篠原 灯", "alias": "若い女"}, {"name": "瀬尾 慎吾"}]
+
+    def found(self, text, characters=PEOPLE):
+        forms = [f for f in people.names(characters) if f["pattern"]]
+        return [m[0] for m in re.finditer("|".join(f["pattern"] for f in forms), text)]
+
+    def test_finds_parts_of_names_but_not_other_words(self):
+        self.assertEqual(self.found("久住と瀬尾 慎吾、篠原灯、冬彦さん。小屋番の男が灯りを"),
+                         ["久住", "瀬尾 慎吾", "篠原灯", "冬彦", "小屋番の男"])
+        self.assertEqual(self.found("久住山、足がガクガク", [*self.PEOPLE, {"name": "ガク"}]), [])
+        brothers = [{"name": "久住 冬彦"}, {"name": "久住 春彦"}]
+        self.assertEqual(self.found("久住と冬彦と春彦", brothers), ["冬彦", "春彦"])
+
+    def test_name_is_hidden_until_it_appears(self):
+        turns = [{"n": 0, "player": "", "reply": "小屋番の男が薪をくべる。"},
+                 {"n": 1, "player": "久住さん?", "reply": "小屋番の男「……茶でも飲むか」"},
+                 {"n": 2, "player": "", "reply": "小屋番の男「久住だ」\n久住「寝ろ」"}]
+        facts = [{"source": 1, "content": "久住 冬彦は篠原 灯に茶を出した", "knowers": ["プレーヤー"]}]
+        before, after = (people.known(0, self.PEOPLE, turns[:n], facts) for n in (2, 3))
+        self.assertEqual((before["name"], after["name"]), ("小屋番の男", "久住"))
+        self.assertEqual(before["facts"][0]["text"], "小屋番の男は若い女に茶を出した")
+        self.assertEqual(after["facts"][0]["text"], "久住は若い女に茶を出した")
+        self.assertEqual(before["first"]["n"], 0)
+        self.assertEqual([s["text"] for s in after["speech"]], ["「……茶でも飲むか」", "「久住だ」", "「寝ろ」"])
+        self.assertEqual([p["name"] for p in people.unnamed(self.PEOPLE, turns[:2])], ["久住 冬彦", "篠原 灯"])
+        self.assertEqual([p["name"] for p in people.unnamed(self.PEOPLE, turns)], ["篠原 灯"])
+
+    def test_prompt_and_memory_use_the_alias(self):
+        story = stories.clean_story({**STORY, "rules": [], "characters": self.PEOPLE})
+        self.id = self.store.start(self.profile, self.store.save_story(story))
+        self.assertIn("- 久住 冬彦 → 小屋番の男", prompt.turn_prompt(self.store.view(self.id), "x"))
+        self.store.add_turn(self.id, 1, 0, "x", "小屋番の男「久住だ」")
+        text = prompt.turn_prompt(self.store.view(self.id), "x")
+        self.assertNotIn("久住 冬彦 →", text)
+        self.assertIn("- 篠原 灯 → 若い女", text)
+        self.llm.answers = [{**EMPTY, "facts": [{"content": "名乗った", "knowers": ["小屋番の男", "瀬尾"], "turn": 1}]}]
+        memory.update(self.store, self.llm, self.id, force=True)
+        self.assertEqual(self.fact("名乗った")["knowers"], ["久住 冬彦", "瀬尾 慎吾"])
+        self.assertIn("「小屋番の男」は久住 冬彦のこと", self.llm.prompts[-1][1])
 
 
 class ReviseTest(unittest.TestCase):

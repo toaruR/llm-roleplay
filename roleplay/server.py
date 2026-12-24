@@ -42,7 +42,7 @@ class App:
         view = self.store.view(id)
         return {
             "id": id, "profile_id": view["profile_id"], "title": view["title"], "turns": view["turns"],
-            "story": {"title": view["story"]["title"], "characters": [c["name"] for c in view["story"]["characters"]]},
+            "story": {"title": view["story"]["title"]}, "names": people.names(view["story"]["characters"]),
             "player": view["profile"]["name"] or view["profile"]["label"], "llm": self.llm.name,
         }
 
@@ -58,11 +58,11 @@ class App:
 
     def person(self, id: int, index: int, at: int) -> dict:
         view = self.store.view(id)
-        names = [c["name"] for c in view["story"]["characters"]]
-        if index >= len(names) or not 0 <= at <= view["last"]:
+        characters = view["story"]["characters"]
+        if index >= len(characters) or not 0 <= at <= view["last"]:
             raise NotFound
         return {
-            **people.known(names[index], view["turns"][:at + 1], self.store.facts_by(id, at)),
+            **people.known(index, characters, view["turns"][:at + 1], self.store.facts_by(id, at)),
             "at": at, "pending": max(0, at - max(view["remembered"], 0)),
             "busy": self.keeper.busy(id), "error": view["memory_error"],
         }

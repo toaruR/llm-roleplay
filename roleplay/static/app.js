@@ -98,7 +98,7 @@ async function storiesPage() {
 }
 
 const STORY_FIELDS = ['title', 'world', 'opening', 'player_role', 'mode'];
-const PERSON_FIELDS = ['name', 'personality', 'voice', 'sample', 'goal', 'relations'];
+const PERSON_FIELDS = ['name', 'alias', 'personality', 'voice', 'sample', 'goal', 'relations'];
 
 async function storyPage(id) {
   let story = { characters: [], rules: [], plot: [], mode: 'guide' };
@@ -169,6 +169,7 @@ async function storyPage(id) {
         h('div.row', {}, h('h3', {}, '登場人物'), h('button.plain.danger.push', { type: 'button', onclick: () => { box.remove(); refreshTargets(); } }, '外す')),
         order('この人物に注文を付ける', '例: 老獪な感じに', () => [...people.children].indexOf(box) + 1),
         item('名前', 'name', { required: true, oninput: () => refreshTargets() }),
+        item('名前が分かるまでの呼び方', 'alias', { placeholder: '例: 小屋番の男', note: '空欄なら最初から名前で書く。使うときは、始まりの場面にも名前を書かない' }),
         item('性格・背景', 'personality', { rows: 2 }),
         item('口調', 'voice', { rows: 2 }),
         item('台詞の例', 'sample', { rows: 2 }),
@@ -302,41 +303,30 @@ async function playPage() {
 
 // 会話
 
-/** 文章の中の名前を探す正規表現。「ガクガク」のように、同じ種類の文字が続く語の一部は拾わない。 */
-function namePattern(names) {
-  if (!names.length) return null;
-  const kinds = ['[\\p{Script=Katakana}ー]', '\\p{Script=Han}', '[A-Za-z]'];
-  const edge = char => kinds.find(k => new RegExp(k, 'u').test(char));
-  return new RegExp(names.map(name => {
-    const [before, after] = [edge([...name][0]), edge([...name].at(-1))];
-    return (before ? `(?<!${before})` : '') + name.replace(/[.*+?^${}()|[\]\\\/-]/g, '\\$&') + (after ? `(?!${after})` : '');
-  }).join('|'), 'gu');
-}
-
-/** 返事を段落に分ける。open があれば、登場人物の名前を押せるようにする。names は長い順。 */
+/** 返事を段落に分ける。names はサーバーが返す名前の一覧で、長い順。open があれば、名前を押せるようにする。 */
 function prose(text, names, open) {
-  const link = (name, props) => h('button.name', { type: 'button', title: `${name}について分かっていること`, onclick: action(() => open(name)), ...props }, name);
-  const pattern = open && namePattern(names);
+  const link = (name, person, props) => h('button.name', { type: 'button', title: `${name}について分かっていること`, onclick: action(() => open(person)), ...props }, name);
+  const found = names.filter(n => n.pattern);
+  const pattern = open && found.length > 0 && new RegExp(found.map(n => n.pattern).join('|'), 'g');
   const linked = line => {
     if (!pattern) return [line];
     const parts = [];
     let from = 0;
     for (const match of line.matchAll(pattern)) {
-      parts.push(line.slice(from, match.index), link(match[0], { tabIndex: -1 }));
+      parts.push(line.slice(from, match.index), link(match[0], found.find(n => n.text === match[0]).person, { tabIndex: -1 }));
       from = match.index + match[0].length;
     }
     return [...parts, line.slice(from)];
   };
   return h('div.prose', {}, lines(text).map(line => {
-    const name = names.find(n => line.startsWith(n) && /^\s*[「『]/.test(line.slice(n.length)));
-    return name ? h('p.line', {}, h('b', {}, open ? link(name) : name), linked(line.slice(name.length).trim())) : h('p', {}, linked(line));
+    const name = names.find(n => line.startsWith(n.text) && /^\s*[「『]/.test(line.slice(n.text.length)));
+    return name ? h('p.line', {}, h('b', {}, open ? link(name.text, name.person) : name.text), linked(line.slice(name.text.length).trim())) : h('p', {}, linked(line));
   }));
 }
 
 async function sessionPage(id, token) {
   let session = await api('GET', `/sessions/${id}`);
   let writing = false;
-  const names = [...session.story.characters].sort((a, b) => b.length - a.length);
   const log = h('div', { ariaLive: 'polite' });
   const draftKey = `message-${id}`;
   const input = h('textarea', {
@@ -354,7 +344,7 @@ async function sessionPage(id, token) {
   function draw() {
     const last = session.turns.at(-1).n;
     log.replaceChildren(...session.turns.map(t => h('section.turn', {},
-      t.player && mine(t.player), prose(t.reply, names, name => openPerson(id, session.story.characters.indexOf(name), t.n)),
+      t.player && mine(t.player), prose(t.reply, session.names, person => openPerson(id, person, t.n)),
       h('div.tools', {},
         t.n === last && t.n > 0 && h('button.plain', { type: 'button', disabled: writing, onclick: () => write(t.player, true) }, '返事を作り直す'),
         t.n < last && h('button.plain', { type: 'button', disabled: writing, onclick: action(() => rewind(t.n)) }, 'ここまで戻る')))));
@@ -408,7 +398,7 @@ async function sessionPage(id, token) {
         }
         if (text) {
           const follow = atBottom();
-          const next = prose(text, names);
+          const next = prose(text, session.names);
           body.replaceWith(next);
           body = next;
           if (follow) toBottom();

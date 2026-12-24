@@ -4,6 +4,7 @@ import math
 import re
 import unicodedata
 
+from .people import unnamed
 from .stories import PLAYER
 
 MAX_FACTS = 80
@@ -25,6 +26,10 @@ NARRATOR = f"""あなたはロールプレイの語り手です。地の文と�
 - {PLAYER}の台詞、行動、気持ち、選択を勝手に書かない。{PLAYER}が動ける余地を残して止める。
 - 台詞は 名前「台詞」 の形で書き、地の文とは行を分ける。その場にいる人物だけが話す。
   名前は「登場人物」の見出しどおりに書き、省略しない。
+- 「まだ名前が分かっていない人物」に載っている人物は、地の文でも台詞の前でも、名前を書かずに、示した呼び方で書く。
+  名乗る、誰かに名前を呼ばれるなど、{PLAYER}に名前が伝わったら、その後は伝わった名前で書く。姓だけが伝わったなら姓で書く。
+  名前は必ず台詞の中で初めて出す。その台詞より前の地の文には、同じ返事の中でも名前を書かない。
+  名前は隠し続けず、初対面の会話の自然な流れで伝える。{PLAYER}に尋ねられたら、隠す事情がない限り名乗らせる。
 - 登場人物の性格と口調を守り、互いに混ぜない。全員を毎回話させる必要はない。
 - 1回の返事は 150〜400 字を目安にし、場面を少しだけ進める。同じ言い回しや展開を繰り返さない。
 - 記号での装飾、見出し、箇条書き、選択肢の提示、設定やルールの説明はしない。物語の文章だけを書く。
@@ -141,9 +146,12 @@ def turn_prompt(view: dict, player: str) -> str:
         f"- (ターン{f['source']}) {f['content']} [知っている人物: {'、'.join(f['knowers']) or 'なし'}]"
         for f in _facts(view, query))
 
+    hidden = "\n".join(f"- {p['name']} → {p['alias']}" for p in unnamed(view["story"]["characters"], view["turns"]))
+
     def build() -> str:
         return "\n\n".join(filter(None, [
             _block("展開", _plot(view)),
+            _block("まだ名前が分かっていない人物", hidden),
             _block("あらすじ", view["summary"]["text"]),
             _block("覚えていること", facts),
             _block("関係しそうな過去の会話(抜粋)", transcript(found)),

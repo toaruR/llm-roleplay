@@ -10,7 +10,7 @@ TARGETS = ["物語全体", "世界観", "展開"]
 PLAYER = "プレーヤー"
 
 STORY_TEXT = ["title", "world", "opening", "player_role"]
-CHARACTER_TEXT = ["name", "personality", "voice", "sample", "goal", "relations"]
+CHARACTER_TEXT = ["name", "alias", "personality", "voice", "sample", "goal", "relations"]
 PROFILE_TEXT = ["label", "name", "persona"]
 LIMIT = 8000
 
@@ -107,11 +107,14 @@ DRAFT_SYSTEM = f"""あなたはロールプレイ用の物語を設計する作�
 
 - title: 短い題名
 - world: 世界観。時代、場所、状況、雰囲気を 200〜400 字で
-- opening: プレーヤーに最初に見せる場面を 150〜300 字で。プレーヤーの台詞・行動・気持ちは書かず、動きたくなるところで止める
+- opening: プレーヤーに最初に見せる場面を 150〜300 字で。プレーヤーの台詞・行動・気持ちは書かず、動きたくなるところで止める。
+  alias のある人物は、名前を書かずに alias で書く
 - player_role: 物語の中でのプレーヤーの立場。名前や性格は決めない
 - plot: 起こしたい出来事を順番に 3〜6 件。プレーヤーの選択の結果までは決めない
 - mode: guide(ゆるく導く)、must(要所は必ず起こす)、seed(きっかけだけ)。要望になければ guide
 - characters: 要望に人数がなければ 2〜3 人。口調は互いにはっきり違うものにする
+  - alias: 名前が分かるまでの呼び方。{PLAYER}が最初は名前を知らない人物なら、見た目や立場から「小屋番の男」のように
+    短く、人物ごとに違うものを書く。名前や秘密を含めない。最初から知り合いなら空にする
   - voice: 一人称、語尾、話す長さなど
   - sample: 台詞の例を 2 つ
   - relations: 他の人物やプレーヤーとの関係

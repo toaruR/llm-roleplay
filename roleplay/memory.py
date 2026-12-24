@@ -2,6 +2,7 @@
 
 import threading
 
+from .people import names
 from .prompt import recent_turns, transcript
 from .stories import PLAYER
 from .store import Conflict, NotFound
@@ -31,7 +32,7 @@ FACT_SYSTEM = f"""あなたはロールプレイの記録係です。新しい�
 
 - facts: 新しく分かった事実。約束、持ち物や物の場所、関係や気持ちの変化、秘密、怪我、名前、決めたことなど。
   - 1件を 60 字以内の短い文にする。「彼」「それ」などを使わず、名前と物をはっきり書く。
-    登場人物の名前は、省略せず一覧のとおりに書く。
+    登場人物の名前は、省略せず一覧のとおりに書く。名前の代わりの呼び方で出てきた人物も、名前で書く。
   - turn: その事実が分かったターンの番号。
   - 既にある事実、設定に書かれていること、その場限りの動作や情景は書かない。なければ空にする。
   - 誰かの推測や嘘は、「ガクは〜と言った」のように、発言として書く。
@@ -49,10 +50,12 @@ SUMMARY_SYSTEM = """あなたはロールプレイの記録係です。これま
 - 会話にないことを足さない。全体を 1500 字以内にする。"""
 
 
-def _known_as(names, view: dict) -> list[str]:
+def _known_as(knowers, view: dict) -> list[str]:
+    people = view["story"]["characters"]
+    full = {f["text"]: people[f["person"]]["name"] for f in names(people)}
     own = {view["profile"]["name"], "主人公", "あなた", "私"} - {""}
     own -= {p["name"] for p in view["story"]["characters"]}
-    cleaned = (PLAYER if n.strip() in own else n.strip() for n in names)
+    cleaned = (PLAYER if n.strip() in own else full.get(n.strip(), n.strip()) for n in knowers)
     return list(dict.fromkeys(n for n in cleaned if n))
 
 
@@ -62,6 +65,7 @@ def extract(store, llm, view: dict, through: int) -> None:
     waiting = [i for i in range(len(story["plot"])) if i not in view["beats"]] if story["mode"] != "seed" else []
     prompt = "\n\n".join([
         "# 登場人物\n" + "、".join([p["name"] for p in story["characters"]] + [PLAYER])
+        + "".join(f"\n「{p['alias']}」は{p['name']}のこと" for p in story["characters"] if p.get("alias"))
         + (f"\n{PLAYER}の名前: {view['profile']['name']}" if view["profile"]["name"] else ""),
         "# 既にある事実\n" + ("\n".join(
             f"{f['id']}: {f['content']} [知っている人物: {'、'.join(f['knowers'])}]" for f in view["facts"]) or "なし"),
