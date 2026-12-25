@@ -60,6 +60,51 @@ function choose(name, value, options, props = {}) {
   return h('select', { name, ...props }, options.map(([v, label]) => h('option', { value: v, selected: v === value }, label)));
 }
 
+// LLM の選択
+
+const llmNote = h('span'); // 会話の画面に置く、送り先の説明
+
+function drawLLM(state) {
+  const { kind, model, url, models, error } = state;
+  const local = kind === 'lmstudio';
+  const now = local && models.find(m => m.id === model);
+  const listed = local && !now ? [{ id: model, name: model }, ...models] : models;
+  const label = m => `${m.name}${m.context ? `(文脈 ${m.context.toLocaleString()})` : m.instance ? '(未読み込み)' : '(見つかりません)'}`;
+  const select = h('select', { ariaLabel: '使う LLM', title: error || '返事、記憶、下書きに使う LLM', onchange: async () => {
+    select.disabled = true;
+    const next = select.value ? { kind: 'lmstudio', model: select.value } : { kind: 'claude', model: '' };
+    try { await api('PUT', '/llm', next); drawLLM({ ...state, ...next }); } catch (failure) { say(failure.message); drawLLM(state); }
+  } }, h('option', { value: '', selected: !local }, 'claude'),
+    listed.length > 0 && h('optgroup', { label: 'LM Studio' }, listed.map(m => h('option', { value: m.id, selected: local && m.id === model }, label(m)))));
+  document.getElementById('llm').replaceChildren(select, h('button', { type: 'button', onclick: () => connectDialog(state) }, '接続'));
+  llmNote.textContent = !local ? '設定、記憶、会話は claude に送られます。'
+    : `設定、記憶、会話は LM Studio(${new URL(url).host})に送られます。`
+      + (now?.context && now.context < 16000 ? '文脈の長さが短いので、古い会話が抜けやすくなります。' : '');
+}
+
+const loadLLM = () => api('GET', '/llm').then(drawLLM).catch(error => say(error.message));
+
+function connectDialog(state) {
+  const status = h('p.soft', { role: 'status' }, state.error);
+  const box = h('dialog', { onclose: () => box.remove() }, h('form', { onsubmit: action(async event => {
+    status.textContent = '接続を確かめています…';
+    try {
+      drawLLM(await api('PUT', '/llm/server', Object.fromEntries(new FormData(event.target))));
+      box.close();
+      say('接続しました。使うモデルを画面の上で選んでください。');
+    } catch (error) { status.textContent = error.message; }
+  }) },
+    h('h2', {}, 'LM Studio への接続'),
+    field('接続先', 'url', state.url, { required: true, placeholder: 'http://192.168.0.10:1234' }),
+    field('API トークン', 'token', '', { type: 'password', autocomplete: 'off',
+      note: state.has_token ? '保存済み。変えるときだけ入力' : 'LM Studio で認証を有効にしているときに必要' }),
+    h('p.soft', { style: 'margin-top:10px' }, 'トークンは、この PC の data フォルダーに暗号化せずに保存します。'),
+    status,
+    h('div.row', { style: 'margin-top:18px' }, h('button.main', {}, '接続する'), h('button', { type: 'button', onclick: () => box.close() }, 'やめる'))));
+  document.body.append(box);
+  box.showModal();
+}
+
 // 物語
 
 const MODES = [['guide', 'ゆるく導く'], ['must', '要所は必ず起こす'], ['seed', 'きっかけだけ']];
@@ -427,7 +472,7 @@ async function sessionPage(id, token) {
     h('div.head', {}, h('div', {}, h('h1', {}, session.story.title), h('p.soft', {}, `${session.title} / ${session.player}`)),
       h('button', { type: 'button', onclick: action(() => openMemory(id)) }, '記憶')),
     log,
-    h('div.compose', {}, form, h('p.soft', {}, `Ctrl+Enter で送信。設定、記憶、会話は ${session.llm} に送られます。`)),
+    h('div.compose', {}, form, h('p.soft', {}, 'Ctrl+Enter で送信。', llmNote)),
   ];
 }
 
@@ -540,4 +585,5 @@ async function render() {
   main.replaceChildren(...content.flat());
 }
 addEventListener('hashchange', () => { scrollTo(0, 0); render(); });
+loadLLM();
 render();

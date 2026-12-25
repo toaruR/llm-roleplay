@@ -4,10 +4,11 @@ import re
 import tempfile
 import threading
 import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from roleplay import memory, people, prompt, stories
-from roleplay.llm import LLMError
+from roleplay.llm import Claude, LLMError, LMStudio, Switch
 from roleplay.server import App, make_server
 from roleplay.store import Conflict, NotFound, Store
 
@@ -23,10 +24,14 @@ EMPTY = {"facts": [], "changed": [], "learned": [], "beats": []}
 
 
 class FakeLLM:
-    name = "fake"
 
     def __init__(self):
         self.prompts, self.answers, self.error, self.hook = [], [], None, None
+
+    size = None
+
+    def room(self, system):
+        return self.size
 
     def stream(self, system, text, on_text):
         self.prompts.append((system, text))
@@ -64,7 +69,7 @@ class Base(unittest.TestCase):
             self.store.add_turn(id, view["last"] + 1, view["epoch"], message, f"{message}への返事")
 
     def remember(self, through, facts=(), changed=(), learned=None, beats=()):
-        facts = [(content, knowers, through) for content, knowers in facts]
+        facts = [(content, knowers, through, terms) for content, knowers, *terms in facts]
         self.store.remember(self.id, self.store.view(self.id)["epoch"], through, facts, changed, learned or {}, beats)
 
     def contents(self, at=None):
@@ -171,8 +176,9 @@ class StoreTest(Base):
         self.remember(1, [("古い事実", ["プレーヤー"])])
         with self.store._open() as db:
             db.execute("ALTER TABLE facts DROP COLUMN source")
+            db.execute("ALTER TABLE facts DROP COLUMN terms")
         self.store = Store(self.store.path)
-        self.assertEqual(self.fact("古い事実")["source"], 1)
+        self.assertEqual((self.fact("古い事実")["source"], self.fact("古い事実")["terms"]), (1, []))
         self.assertEqual(len(self.store.facts_by(self.id, 1)), 2)
 
 
@@ -200,15 +206,37 @@ class PromptTest(Base):
         self.assertIn("赤い鍵を井戸に落とした", text.split("# 直近の会話")[0])
         self.assertNotIn("雑談5をする", text.split("# 直近の会話")[1])
 
-    def test_shrinks_search_then_old_turns_but_keeps_facts(self):
+    def test_dropped_turns_are_searched(self):
         self.play("鍵" * 3000, *["長話" * 2000 for _ in range(14)])
         self.remember(3, [("大事な事実", [])])
         self.store.summarize(self.id, 0, "要約", 1, self.store.view(self.id)["summary"])
         text = prompt.turn_prompt(self.store.view(self.id), "鍵鍵の話")
         self.assertLess(len(text), prompt.PROMPT_CHARS)
         self.assertIn("大事な事実", text)
-        self.assertNotIn("関係しそうな過去の会話", text)
+        self.assertIn("鍵鍵", text.split("# 直近の会話")[0])
         self.assertIn("[ターン15]", text)
+
+    def test_small_room_keeps_recent_and_finds_the_rest(self):
+        self.play("赤い鍵を井戸に落とした", *["長" * 300 for _ in range(12)])
+        self.remember(13, [(f"どうでもよい出来事その{i}", []) for i in range(70)])
+        view = self.store.view(self.id)  # あらすじはまだない
+        text = prompt.turn_prompt(view, "井戸のことを聞く", 5000)
+        self.assertLessEqual(len(text), 5000)
+        self.assertIn("赤い鍵を井戸に落とした", text.split("# 直近の会話")[0])
+        self.assertEqual([f"[ターン{n}]" in text for n in (9, 10, 13)], [False, True, True])
+
+    def test_finds_by_other_words_only_through_facts(self):
+        self.play("羅針盤をミオに預ける", *[f"雑談{i}をする" for i in range(12)])
+        self.store.summarize(self.id, 0, "いろいろあった", 9, self.store.view(self.id)["summary"])
+        ask = lambda: prompt.turn_prompt(self.store.view(self.id), "約束の品はどこ?").split("# 直近の会話")[0]
+        self.assertNotIn("羅針盤", ask())
+        self.remember(1, [("ミオは羅針盤を預かった", ["ミオ"], "約束の品", "方位磁針")])
+        self.assertIn("プレーヤー: 羅針盤をミオに預ける", ask())
+        self.assertNotIn("方位磁針", ask())
+
+    def test_rank_prefers_rare_and_short(self):
+        self.assertEqual(prompt.rank("井戸の鍵束", ["鍵束" + "長話" * 300, "鍵束を拾う", "雑談", "井戸で鍵束を見た"]), [3, 1, 0])
+        self.assertEqual(prompt.rank("井戸", []), [])
 
 
 class MemoryTest(Base):
@@ -246,8 +274,31 @@ class MemoryTest(Base):
         self.play(*["長" * 600 for _ in range(12)])
         memory.update(self.store, self.llm, self.id)
         view = self.store.view(self.id)
-        self.assertEqual((view["summary"]["text"], view["summary"]["through"]), ("要約", 4))
-        self.assertEqual(prompt.recent_turns(view)[0]["n"], 5)
+        self.assertEqual((view["summary"]["text"], view["summary"]["through"]), ("要約", 7))
+        self.assertEqual(prompt.recent_turns(view)[0]["n"], 8)
+        self.assertEqual(len(self.llm.prompts), 3)
+
+    def test_small_room_reads_in_parts(self):
+        self.play(*["長" * 300 for _ in range(12)])
+        self.remember(0, [(f"どうでもよい出来事その{i}", []) for i in range(100)])
+        self.llm.size = 3000
+        memory.update(self.store, self.llm, self.id)
+        self.assertLessEqual(max(len(text) for _, text in self.llm.prompts), 3000)
+        view = self.store.view(self.id)
+        self.assertEqual((view["remembered"], view["summary"]["through"]), (12, 10))
+
+    def test_terms_are_cleaned_and_survive_changes(self):
+        self.play("1", "2")
+        self.llm.answers = [{**EMPTY, "facts": [{"content": "ミオは羅針盤を持つ", "knowers": ["ミオ"], "turn": 1,
+                                                 "terms": ["羅針盤", " 約束の品 ", "約束の品", ""]}]}]
+        memory.update(self.store, self.llm, self.id)
+        fact = self.fact("ミオは羅針盤を持つ")
+        self.assertEqual(fact["terms"], ["約束の品"])
+        self.remember(2, learned={fact["id"]: ["ガク"]})
+        fact = self.fact("ミオは羅針盤を持つ")
+        self.assertEqual((fact["knowers"], fact["terms"]), (["ミオ", "ガク"], ["約束の品"]))
+        self.store.edit_fact(self.id, fact["id"], "ミオは羅針盤を持つ", ["ミオ"])
+        self.assertEqual(self.fact("ミオは羅針盤を持つ")["terms"], ["約束の品"])
 
     def test_rewind_during_update_discards_result(self):
         self.play("1", "2", "3")
@@ -353,6 +404,92 @@ class ReviseTest(unittest.TestCase):
             self.whole(characters=[{"number": 1, "name": "ガク"}])
 
 
+class FakeStudio(BaseHTTPRequestHandler):
+    """LM Studio の代わり。トークンが違えば断る。"""
+
+    def log_message(self, *_):
+        pass
+
+    def answer(self, status, body):
+        self.send_response(status)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def allowed(self):
+        if self.headers.get("Authorization") == "Bearer good":
+            return True
+        self.answer(401, b"{}")
+
+    def do_GET(self):
+        if self.allowed():
+            loaded = [{"id": "big:2", "config": {"context_length": self.server.context}}]
+            self.answer(200, json.dumps({"models": [
+                {"type": "llm", "key": "big", "display_name": "Big", "loaded_instances": loaded},
+                {"type": "llm", "key": "cold", "display_name": "Cold", "loaded_instances": []},
+                {"type": "embedding", "key": "embed", "loaded_instances": []}]}).encode())
+
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if self.allowed():
+            self.server.requests.append(body)
+            events = [{"choices": [{"delta": {"content": part}}]} for part in self.server.parts]
+            events.append({"choices": [{"delta": {}, "finish_reason": self.server.finish}]})
+            self.answer(200, "".join(f"data: {json.dumps(e)}\n\n" for e in events).encode() + b"data: [DONE]\n\n")
+
+
+def fake_studio(test):
+    server = ThreadingHTTPServer(("127.0.0.1", 0), FakeStudio)
+    server.context, server.parts, server.finish, server.requests = 32000, ["あ", "い"], "stop", []
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    test.addCleanup(server.server_close)
+    test.addCleanup(server.shutdown)
+    return server, f"http://127.0.0.1:{server.server_address[1]}"
+
+
+class LMStudioTest(unittest.TestCase):
+    def setUp(self):
+        self.studio, url = fake_studio(self)
+        self.llm = LMStudio(url, "good", "big")
+
+    def test_streams_without_thoughts(self):
+        self.studio.parts = ["<thi", "nk>秘密の考え</th", "ink>\n\n夜", "だ"]
+        got = []
+        self.assertEqual(self.llm.stream("決まり", "発言", got.append), "夜だ")
+        self.assertEqual(got, ["夜", "だ"])
+        self.assertEqual(self.studio.requests[0]["model"], "big:2")
+        self.assertEqual([m["content"] for m in self.studio.requests[0]["messages"]], ["決まり", "発言"])
+
+    def test_json_must_match(self):
+        schema = {"type": "object", "properties": {"summary": {"type": "string"}}, "required": ["summary"]}
+        self.studio.parts = ['{"summary": ', '"要約"}']
+        self.assertEqual(self.llm.ask_json("", "x", schema), {"summary": "要約"})
+        self.assertEqual(self.studio.requests[0]["response_format"]["json_schema"]["schema"], schema)
+        for parts in (["{}"], ["文章"]):
+            self.studio.parts = parts
+            with self.assertRaisesRegex(LLMError, "読み取れません"):
+                self.llm.ask_json("", "x", schema)
+
+    def test_short_context_is_refused_not_cut(self):
+        self.studio.context = 4096
+        self.assertLess(self.llm.room("あ" * 1000), 2000)
+        with self.assertRaisesRegex(LLMError, "4096"):
+            self.llm.stream("あ" * 3000, "x", print)
+        self.assertEqual(self.studio.requests, [])
+
+    def test_failures(self):
+        self.studio.finish = "length"
+        with self.assertRaisesRegex(LLMError, "途中で止まりました"):
+            self.llm.stream("", "x", lambda _: None)
+        self.studio.finish = None
+        with self.assertRaisesRegex(LLMError, "途中で切れました"):
+            self.llm.stream("", "x", lambda _: None)
+        with self.assertRaisesRegex(LLMError, "トークン"):
+            LMStudio(self.llm.url, "bad", "big").models()
+        with self.assertRaisesRegex(LLMError, "見つかりません"):
+            LMStudio(self.llm.url, "good", "gone").stream("", "x", print)
+
+
 class ServerTest(Base):
     def setUp(self):
         super().setUp()
@@ -444,8 +581,8 @@ class ServerTest(Base):
         for n, reply in enumerate(["窓辺にミオが立つ。\nミオ「……誰」\nガク「ミオ「さん」でさあ」", "ミオ 「一」", "ミオ「二」\nミオ『三』"], 1):
             self.store.add_turn(self.id, n, 0, "x", reply)
         secret = self.fact("ミオは合鍵を隠している")["id"]
-        self.store.remember(self.id, 0, 3, [("ミオは泳げない", ["プレーヤー"], 2), ("ミオはガクが苦手", ["ガク"], 1),
-                                            ("ガクは商人", ["プレーヤー"], 1)], [], {secret: ["プレーヤー"]}, [])
+        self.store.remember(self.id, 0, 3, [("ミオは泳げない", ["プレーヤー"], 2, []), ("ミオはガクが苦手", ["ガク"], 1, []),
+                                            ("ガクは商人", ["プレーヤー"], 1, [])], [], {secret: ["プレーヤー"]}, [])
         one, two, three = (self.person(0, n) for n in (1, 2, 3))
         self.assertEqual((one["facts"], one["first"]), ([], {"n": 1, "text": "窓辺にミオが立つ。"}))
         self.assertEqual([s["text"] for s in one["speech"]], ["「……誰」"])
@@ -468,6 +605,30 @@ class ServerTest(Base):
         self.assertEqual(self.call("POST", f"/api/sessions/{self.id}/turns", {"player": " "})[0], 400)
         self.assertEqual(self.call("POST", f"/api/sessions/{self.id}/rewind", {"to": 0})[0], 409)
         self.assertEqual(self.call("POST", "/api/sessions/999/turns", {"player": "x"})[0], 404)
+
+    def test_switches_llm_and_hides_token(self):
+        studio, url = fake_studio(self)
+        claude = Claude()
+        claude.stream = lambda *_: "claude の返事"
+        self.app.llm = Switch(self.store, claude)
+        self.assertEqual(self.call("PUT", "/api/llm", {"kind": "lmstudio", "model": "big"})[0], 502)
+        for bad in ("ftp://a", "http://a/b", "http://u:p@a", "http://a:x"):
+            self.assertEqual(self.call("PUT", "/api/llm/server", {"url": bad})[0], 400, bad)
+        self.assertEqual(self.call("PUT", "/api/llm/server", {"url": url, "token": "bad"})[0], 502)
+        self.assertEqual(self.store.settings(), {})
+        status, text = self.call("PUT", "/api/llm/server", {"url": url + "/v1", "token": "good"})
+        self.assertEqual((status, [m["id"] for m in json.loads(text)["models"]]), (200, ["big", "cold"]))
+        self.assertNotIn("good", text + self.call("GET", "/api/llm")[1])
+        self.assertEqual(self.call("PUT", "/api/llm/server", {"url": url})[0], 200)  # 保存済みのトークンを使う
+        other, other_url = fake_studio(self)
+        self.assertEqual(self.call("PUT", "/api/llm/server", {"url": other_url})[0], 502)  # 別の相手には渡さない
+        self.turn(player="1")
+        self.call("PUT", "/api/llm", {"kind": "lmstudio", "model": "big"})
+        self.turn(player="2")
+        self.assertIn("claude の返事", studio.requests[0]["messages"][1]["content"])
+        self.call("PUT", "/api/llm", {"kind": "claude"})
+        self.turn(player="3")
+        self.assertEqual([r for _, r in self.replies()], ["claude の返事", "あい", "claude の返事"])
 
 
 if __name__ == "__main__":

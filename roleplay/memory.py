@@ -3,13 +3,16 @@
 import threading
 
 from .people import names
-from .prompt import recent_turns, transcript
+from .prompt import FACT_SHARE, pick_facts, recent_turns, system_prompt, transcript
 from .stories import PLAYER
 from .store import Conflict, NotFound
 
 INTERVAL = 3  # 何ターンごとに事実を取り出すか
-KEEP_TURNS = 8  # あらすじにせず、そのまま渡す直近のターン数
+BATCH = 10  # 事実を取り出すとき、一度に読むターン数の上限
+KEEP_TURNS = 8  # あらすじにせず、そのまま渡す直近のターン数の上限
 KEEP_CHARS = 9000  # 直近の会話がこの量を超えたら、古い部分をあらすじにする
+KEEP_SHARE = 0.5  # 渡せる量が少ない LLM では、そのうちこの割合を超えたらあらすじにする
+AFTER_SHARE = 0.7  # あらすじにした後に残す量の、超えてはいけない量に対する割合
 
 _STRINGS = {"type": "array", "items": {"type": "string"}}
 
@@ -20,7 +23,7 @@ def _object(properties: dict) -> dict:
 
 FACT_SCHEMA = _object({
     "facts": {"type": "array", "items": _object(
-        {"content": {"type": "string"}, "knowers": _STRINGS, "turn": {"type": "integer"}})},
+        {"content": {"type": "string"}, "knowers": _STRINGS, "turn": {"type": "integer"}, "terms": _STRINGS})},
     "changed": {"type": "array", "items": {"type": "integer"}},
     "learned": {"type": "array", "items": _object({"id": {"type": "integer"}, "knowers": _STRINGS})},
     "beats": {"type": "array", "items": {"type": "integer"}},
@@ -41,6 +44,9 @@ FACT_SYSTEM = f"""あなたはロールプレイの記録係です。新しい�
   - knowers の全員が、content の全部を知っているようにする。隠し事や嘘では、見聞きできたことと、隠された中身を
     別の事実に分ける。例: ガクがミオに旅の目的を偽ったら、「ガクはミオに、商売で来たと言った」(ミオも知る)と、
     「ガクの本当の目的は人捜しである」(ミオは知らない)に分ける。「ミオに目的を隠した」にミオを入れない。
+  - terms: 後で別の言葉で話題にされても、この事実を探せるようにする言葉を 3〜5 個。同じ意味の言葉、まとめた呼び方、
+    その物や出来事の役割など、content にない言い方だけを短く書く。人物の名前は入れない。
+    例: 「ミオは羅針盤をガクに預けた」なら「方位磁針、約束の品、預かり物、お守り」。
 - changed: 既にある事実のうち、新しい会話で正しくなくなったものの id。新しい状態は facts に書く。
 - learned: 既にある事実を、新しい会話で新たに知った人物。id と、加わった人物の名前。
 - beats: 予定された出来事のうち、新しい会話の中で実際に起きたものの番号。予告や準備だけなら入れない。"""
@@ -65,25 +71,46 @@ def _known_as(knowers, view: dict) -> list[str]:
     return list(dict.fromkeys(n for n in cleaned if n))
 
 
-def extract(store, llm, view: dict, through: int) -> None:
+def _terms(fact: dict) -> list[str]:
+    terms = (t.strip() for t in fact.get("terms", []))
+    return list(dict.fromkeys(t for t in terms if 0 < len(t) <= 30 and t not in fact["content"]))[:6]
+
+
+def _fact_prompt(view: dict, through: int, room: int | None) -> str:
     story = view["story"]
     turns = [t for t in view["turns"] if view["remembered"] < t["n"] <= through]
-    waiting = [i for i in range(len(story["plot"])) if i not in view["beats"]] if story["mode"] != "seed" else []
-    prompt = "\n\n".join([
+    waiting = _waiting(view)
+    new = transcript(turns)
+    facts = view["facts"] if room is None else pick_facts(view["facts"], new, room * FACT_SHARE)
+    return "\n\n".join([
         "# 登場人物\n" + "、".join([p["name"] for p in story["characters"]] + [PLAYER])
         + "".join(f"\n「{p['alias']}」は{p['name']}のこと" for p in story["characters"] if p.get("alias"))
         + (f"\n{PLAYER}の名前: {view['profile']['name']}" if view["profile"]["name"] else ""),
         "# 既にある事実\n" + ("\n".join(
-            f"{f['id']}: {f['content']} [知っている人物: {'、'.join(f['knowers'])}]" for f in view["facts"]) or "なし"),
+            f"{f['id']}: {f['content']} [知っている人物: {'、'.join(f['knowers'])}]" for f in facts) or "なし"),
         "# 予定された出来事\n" + ("\n".join(f"{i + 1}: {story['plot'][i]}" for i in waiting) or "なし"),
         "# 直前までの会話(参考。ここからは記録しない)\n" + (
             transcript([t for t in view["turns"] if t["n"] <= view["remembered"]][-2:]) or "なし"),
-        "# 新しい会話\n" + transcript(turns),
+        "# 新しい会話\n" + new,
     ])
+
+
+def _waiting(view: dict) -> list[int]:
+    story = view["story"]
+    return [i for i in range(len(story["plot"])) if i not in view["beats"]] if story["mode"] != "seed" else []
+
+
+def extract(store, llm, view: dict) -> None:
+    """まだ読んでいないターンから、LLM に渡せる分だけ事実を取り出す。"""
+    story, waiting, room = view["story"], _waiting(view), llm.room(FACT_SYSTEM)
+    for through in range(min(view["last"], view["remembered"] + BATCH), view["remembered"], -1):
+        prompt = _fact_prompt(view, through, room)
+        if room is None or len(prompt) <= room:
+            break
     answer = llm.ask_json(FACT_SYSTEM, prompt, FACT_SCHEMA)
     known = {f["id"] for f in view["facts"]}
     facts = [(f["content"].strip(), _known_as(f["knowers"], view),
-              f["turn"] if view["remembered"] < f["turn"] <= through else through)
+              f["turn"] if view["remembered"] < f["turn"] <= through else through, _terms(f))
              for f in answer["facts"] if f["content"].strip()]
     learned = {l["id"]: _known_as(l["knowers"], view) for l in answer["learned"] if l["id"] in known}
     happened = [i for i in waiting if i + 1 in answer["beats"]]
@@ -93,28 +120,48 @@ def extract(store, llm, view: dict, through: int) -> None:
                    [i for i in answer["changed"] if i in known], learned, happened)
 
 
-def summarize(store, llm, view: dict, through: int) -> None:
+def summarize(store, llm, view: dict, through: int) -> bool:
+    """through ターン目までを、LLM に渡せる分だけあらすじに加える。"""
+    room = llm.room(SUMMARY_SYSTEM)
     turns = [t for t in recent_turns(view) if t["n"] <= through]
-    prompt = f"# これまでのあらすじ\n{view['summary']['text'] or 'なし'}\n\n# 新しい会話\n{transcript(turns)}"
+    while True:
+        prompt = f"# これまでのあらすじ\n{view['summary']['text'] or 'なし'}\n\n# 新しい会話\n{transcript(turns)}"
+        if room is None or len(prompt) <= room or len(turns) == 1:
+            break
+        turns.pop()
     text = llm.ask_json(SUMMARY_SYSTEM, prompt, SUMMARY_SCHEMA)["summary"].strip()
     if text:
-        store.summarize(view["id"], view["epoch"], text, through, view["summary"])
+        store.summarize(view["id"], view["epoch"], text, turns[-1]["n"], view["summary"])
+    return bool(text)
+
+
+def _overflow(view: dict, keep: float) -> int | None:
+    """直近の会話が keep 字を超えていれば、あらすじに回す最後のターンを返す。"""
+    recent = recent_turns(view)
+    sizes = [len(t["player"]) + len(t["reply"]) for t in recent]
+    if sum(sizes) <= keep:
+        return None
+    kept = 2
+    while kept < min(KEEP_TURNS, len(recent)) and sum(sizes[-kept - 1:]) <= keep * AFTER_SHARE:
+        kept += 1
+    # まだ事実を取り出していないターンは、あらすじに回さない
+    through = min(view["last"] - kept, view["remembered"])
+    return through if recent[0]["n"] <= through else None
 
 
 def update(store, llm, session_id: int, force: bool = False) -> None:
     """必要な分だけ記憶を更新する。前に失敗した分も、ここでまとめて読み直す。"""
     view = store.view(session_id)
     if view["last"] - view["remembered"] >= (1 if force else INTERVAL):
-        # 失敗が続いて溜まっていても、一度に読む量は抑える
         while view["remembered"] < view["last"]:
-            extract(store, llm, view, min(view["last"], view["remembered"] + 10))
+            extract(store, llm, view)
             view = store.view(session_id)
-    recent = recent_turns(view)
-    size = sum(len(t["player"]) + len(t["reply"]) for t in recent)
-    # まだ事実を取り出していないターンは、あらすじに回さない
-    through = min(view["last"] - KEEP_TURNS, view["remembered"])
-    if size > KEEP_CHARS and recent[0]["n"] <= through:
-        summarize(store, llm, view, through)
+    room = llm.room(system_prompt(view))
+    keep = KEEP_CHARS if room is None else min(KEEP_CHARS, room * KEEP_SHARE)
+    while (through := _overflow(view, keep)) is not None:
+        if not summarize(store, llm, view, through):
+            return
+        view = store.view(session_id)
 
 
 class Keeper:

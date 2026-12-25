@@ -10,7 +10,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 from . import memory, people, prompt, stories
-from .llm import Claude, LLMError
+from .llm import Claude, LLMError, Switch
 from .store import Conflict, NotFound, Store
 from .stories import Invalid
 
@@ -43,7 +43,7 @@ class App:
         return {
             "id": id, "profile_id": view["profile_id"], "title": view["title"], "turns": view["turns"],
             "story": {"title": view["story"]["title"]}, "names": people.names(view["story"]["characters"]),
-            "player": view["profile"]["name"] or view["profile"]["label"], "llm": self.llm.name,
+            "player": view["profile"]["name"] or view["profile"]["label"],
         }
 
     def memory(self, id: int) -> dict:
@@ -79,7 +79,8 @@ class App:
                     raise Conflict
                 player = player or view["turns"][-1]["player"]
                 view = self.store.view(id, n - 1)
-            text = self.llm.stream(prompt.system_prompt(view), prompt.turn_prompt(view, player), on_text)
+            system = prompt.system_prompt(view)
+            text = self.llm.stream(system, prompt.turn_prompt(view, player, self.llm.room(system)), on_text)
             self.store.add_turn(id, n, view["epoch"], player, text)
         finally:
             self.release(id)
@@ -179,6 +180,29 @@ class Handler(BaseHTTPRequestHandler):
             raise Invalid("JSON の形が正しくありません。")
         return body
 
+    # LLM の選択
+
+    def choose_llm(self, *, body, **_):
+        kind = body.get("kind")
+        if kind not in ("claude", "lmstudio"):
+            raise Invalid("LLM の種類が正しくありません。")
+        self.app.llm.choose(kind, _message(body, "model", 300, empty=True))
+
+    def connect_llm(self, *, body, **_):
+        url, token = _message(body, "url", 300), _message(body, "token", 500, empty=True)
+        try:
+            parts = urlsplit(url if "://" in url else "http://" + url)
+            valid = (parts.scheme in ("http", "https") and parts.hostname and parts.port != 0 and "@" not in parts.netloc
+                     and parts.path.rstrip("/") in ("", "/v1") and not parts.query and not parts.fragment)
+        except ValueError:
+            valid = False
+        if not valid or not re.fullmatch(r"[!-~]+", url):
+            raise Invalid("接続先は http://192.168.0.10:1234 のような形で入力してください。")
+        if not re.fullmatch(r"[!-~]*", token):
+            raise Invalid("API トークンに使えない文字が入っています。")
+        self.app.llm.connect(f"{parts.scheme}://{parts.netloc}", token)
+        return self.app.llm.state()
+
     # 物語とプロファイル
 
     def draft(self, *, body, **_):
@@ -246,6 +270,9 @@ class Handler(BaseHTTPRequestHandler):
 STREAMED = object()
 ID = r"/(\d+)"
 ROUTES = [
+    ("GET", "/api/llm", lambda h, **_: h.app.llm.state()),
+    ("PUT", "/api/llm", Handler.choose_llm),
+    ("PUT", "/api/llm/server", Handler.connect_llm),
     ("GET", "/api/stories", lambda h, **_: h.app.store.stories()),
     ("POST", "/api/stories", lambda h, body, **_: {"id": h.app.store.save_story(stories.clean_story(body))}),
     ("POST", "/api/stories/draft", Handler.draft),
@@ -294,7 +321,8 @@ def main() -> None:
     parser.add_argument("--model", help="claude に渡すモデル名(省略時は CLI の既定)")
     parser.add_argument("--no-browser", action="store_true")
     args = parser.parse_args()
-    app = App(Store(args.data / "roleplay.sqlite3"), Claude(args.model))
+    store = Store(args.data / "roleplay.sqlite3")
+    app = App(store, Switch(store, Claude(args.model)))
     try:
         server = make_server(app, args.port)
     except OSError:

@@ -31,7 +31,7 @@ CREATE TABLE IF NOT EXISTS facts (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
   content TEXT NOT NULL, knowers TEXT NOT NULL, manual INTEGER NOT NULL DEFAULT 0,
-  turn INTEGER NOT NULL, ended INTEGER, source INTEGER);
+  turn INTEGER NOT NULL, ended INTEGER, source INTEGER, terms TEXT NOT NULL DEFAULT '[]');
 CREATE INDEX IF NOT EXISTS facts_session ON facts(session_id);
 CREATE TABLE IF NOT EXISTS summaries (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -43,6 +43,7 @@ CREATE TABLE IF NOT EXISTS memory_runs (
 CREATE TABLE IF NOT EXISTS beats (
   session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
   beat INTEGER NOT NULL, turn INTEGER NOT NULL, PRIMARY KEY (session_id, beat));
+CREATE TABLE IF NOT EXISTS settings (id INTEGER PRIMARY KEY CHECK (id = 1), data TEXT NOT NULL);
 """
 
 
@@ -67,8 +68,10 @@ class Store:
         with self._open() as db:
             for statement in SCHEMA.split(";"):
                 db.execute(statement)
-            if "source" not in {r["name"] for r in db.execute("PRAGMA table_info(facts)")}:
-                db.execute("ALTER TABLE facts ADD COLUMN source INTEGER")  # 最初の版で作ったデータ
+            columns = {r["name"] for r in db.execute("PRAGMA table_info(facts)")}
+            for name, kind in (("source", "INTEGER"), ("terms", "TEXT NOT NULL DEFAULT '[]'")):
+                if name not in columns:
+                    db.execute(f"ALTER TABLE facts ADD COLUMN {name} {kind}")  # 前の版で作ったデータ
 
     @contextmanager
     def _open(self, write: bool = False):
@@ -87,6 +90,17 @@ class Store:
             raise
         finally:
             db.close()
+
+    # LLM の選択と接続先
+
+    def settings(self) -> dict:
+        with self._open() as db:
+            row = db.execute("SELECT data FROM settings").fetchone()
+        return json.loads(row["data"]) if row else {}
+
+    def save_settings(self, data: dict) -> None:
+        with self._open(write=True) as db:
+            db.execute("INSERT OR REPLACE INTO settings VALUES (1, ?)", (_dump(data),))
 
     # 物語とプロファイル
 
@@ -180,7 +194,7 @@ class Store:
             turns = db.execute("SELECT n, player, reply FROM turns WHERE session_id = ? AND n <= ? ORDER BY n",
                                (id, at)).fetchall()
             facts = db.execute(
-                "SELECT id, content, knowers, manual, turn, coalesce(source, turn) AS source FROM facts "
+                "SELECT id, content, knowers, terms, manual, turn, coalesce(source, turn) AS source FROM facts "
                 "WHERE session_id = ? AND turn <= ? AND (ended IS NULL OR ended > ?) ORDER BY turn, id",
                 (id, at, at)).fetchall()
             summary = db.execute(
@@ -195,7 +209,7 @@ class Store:
             "memory_error": session["memory_error"],
             "story": json.loads(session["story"]), "profile": json.loads(session["profile"]),
             "last": at, "turns": [dict(t) for t in turns],
-            "facts": [{**dict(f), "knowers": json.loads(f["knowers"])} for f in facts],
+            "facts": [{**dict(f), "knowers": json.loads(f["knowers"]), "terms": json.loads(f["terms"])} for f in facts],
             "summary": dict(summary) if summary else {"text": "", "through": -1, "turn": 0},
             "remembered": -1 if through is None else through,
             "beats": [b["beat"] for b in beats],
@@ -253,9 +267,9 @@ class Store:
     # 記憶
 
     @staticmethod
-    def _add_fact(db, id, content, knowers, turn, manual=False, source=None) -> None:
-        db.execute("INSERT INTO facts (session_id, content, knowers, manual, turn, source) VALUES (?,?,?,?,?,?)",
-                   (id, content, _dump(knowers), int(manual), turn, turn if source is None else source))
+    def _add_fact(db, id, content, knowers, turn, manual=False, source=None, terms=()) -> None:
+        db.execute("INSERT INTO facts (session_id, content, knowers, manual, turn, source, terms) VALUES (?,?,?,?,?,?,?)",
+                   (id, content, _dump(knowers), int(manual), turn, turn if source is None else source, _dump(list(terms))))
 
     def edit_fact(self, id: int, fact_id: int | None, content: str | None, knowers: list[str]) -> None:
         """手での追加・修正・削除(content が None)。今のターンに結び付ける。"""
@@ -266,7 +280,9 @@ class Store:
                     (last, fact_id, id)).rowcount:
                 raise Conflict
             if content is not None:
-                self._add_fact(db, id, content, knowers, last, manual=True)
+                # 知っている人物だけを直したなら、検索用の言葉はそのまま使える
+                same = db.execute("SELECT terms FROM facts WHERE id = ? AND content = ?", (fact_id, content)).fetchone()
+                self._add_fact(db, id, content, knowers, last, manual=True, terms=json.loads(same["terms"]) if same else ())
 
     def edit_summary(self, id: int, text: str) -> None:
         with self._open(write=True) as db:
@@ -279,7 +295,7 @@ class Store:
     def remember(self, id: int, epoch: int, through: int, facts, changed, learned, beats) -> None:
         """through ターン目までを読んで得た記憶を加える。
 
-        facts: [(内容, 知っている人物, 起きたターン)]、changed: [事実の id]、learned: {事実の id: 加わった人物}
+        facts: [(内容, 知っている人物, 起きたターン, 検索用の言葉)]、changed: [事実の id]、learned: {事実の id: 加わった人物}
         """
         with self._open(write=True) as db:
             self._guard(db, id, epoch)
@@ -298,9 +314,10 @@ class Store:
                 if more:
                     turn = max(through, fact["turn"])
                     db.execute("UPDATE facts SET ended = ? WHERE id = ?", (turn, fact_id))
-                    self._add_fact(db, id, fact["content"], known + more, turn, fact["manual"])
-            for content, knowers, source in facts:
-                self._add_fact(db, id, content, knowers, through, source=source)
+                    self._add_fact(db, id, fact["content"], known + more, turn, fact["manual"],
+                                   terms=json.loads(fact["terms"]))
+            for content, knowers, source, terms in facts:
+                self._add_fact(db, id, content, knowers, through, source=source, terms=terms)
             for beat in beats:
                 db.execute("INSERT OR IGNORE INTO beats VALUES (?,?,?)", (id, beat, through))
             db.execute("INSERT INTO memory_runs VALUES (?,?)", (id, through))

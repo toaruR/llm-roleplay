@@ -3,13 +3,17 @@
 import math
 import re
 import unicodedata
+from collections import Counter
+from functools import lru_cache
 
 from .people import partly_known
 from .stories import PLAYER
 
 MAX_FACTS = 80
+FACT_SHARE = 0.4  # 渡せる量のうち、事実に使ってよい割合
 MAX_FOUND = 3
 FOUND_CHARS = 700
+MIN_RECENT = 4  # 検索結果を減らしてでも残す、直近のターン数
 PROMPT_CHARS = 40_000
 
 MODE_RULES = {
@@ -98,57 +102,79 @@ def transcript(turns: list[dict]) -> str:
     return "\n".join(parts)
 
 
-def _grams(text: str) -> set[str]:
-    """2文字ずつの組。助詞などを拾わないよう、ひらがなだけの組は除く。"""
-    grams = set()
+@lru_cache(maxsize=4096)
+def _grams(text: str) -> Counter:
+    """2文字ずつの組の数。助詞などを拾わないよう、ひらがなだけの組は除く。"""
+    grams = Counter()
     for word in re.findall(r"\w+", unicodedata.normalize("NFKC", text).lower()):
-        grams.update(word[i:i + 2] for i in range(len(word) - 1))
-    return {g for g in grams if not re.fullmatch(r"[ぁ-ゖー]+", g)}
+        grams.update(g for g in (word[i:i + 2] for i in range(len(word) - 1)) if not re.fullmatch(r"[ぁ-ゖー]+", g))
+    return grams
 
 
-def rank(query: str, texts: list[str]) -> list[tuple[float, int]]:
-    """珍しい文字の組が多く一致する順に (点数, 位置) を返す。一致しないものは含めない。"""
-    wanted = _grams(query)
+def rank(query: str, texts: list[str]) -> list[int]:
+    """BM25 で、query に近い順の位置を返す。同点なら新しいもの、つまり後ろを先にする。一致しないものは含めない。"""
     documents = [_grams(text) for text in texts]
-    weights = {}
-    for gram in wanted:
+    sizes = [sum(d.values()) for d in documents]
+    average = sum(sizes) / len(sizes) if any(sizes) else 1
+    scores = [0.0] * len(texts)
+    for gram in _grams(query):
         hits = sum(gram in d for d in documents)
-        weights[gram] = math.log(1 + len(documents) / hits) if hits else 0
-    scores = [(sum(weights[g] for g in wanted & d), i) for i, d in enumerate(documents)]
-    return sorted((s for s in scores if s[0] > 0), key=lambda s: (-s[0], -s[1]))
+        rarity = math.log(1 + (len(documents) - hits + 0.5) / (hits + 0.5))
+        for i, d in enumerate(documents):
+            if gram in d:
+                scores[i] += rarity * d[gram] * 2.2 / (d[gram] + 1.2 * (0.25 + 0.75 * sizes[i] / average))
+    return sorted((i for i, s in enumerate(scores) if s > 0), key=lambda i: (-scores[i], -i))
+
+
+def _fact_texts(facts: list[dict]) -> list[str]:
+    return ["\n".join([f["content"], *f["terms"]]) for f in facts]
+
+
+def _search(view: dict, old: list[dict], player: str, query: str) -> list[dict]:
+    """関係しそうな過去のターン。複数の探し方の順位を混ぜる(RRF)。
+
+    会話に出ない言い方で聞かれても、事実に付けた別の言い方から、その事実が生まれたターンにたどり着ける。
+    """
+    texts = [t["player"] + "\n" + t["reply"] for t in old]
+    place = {t["n"]: i for i, t in enumerate(old)}
+    facts = [f for f in view["facts"] if f["source"] in place and f["source"] > 0]
+    by_fact = list(dict.fromkeys(place[facts[i]["source"]] for i in rank(player, _fact_texts(facts))))
+    scores: dict[int, float] = {}
+    # 今の発言を主に、直前の返事は補助に使う
+    for weight, order in ((1, rank(player, texts)), (1, by_fact), (0.3, rank(query, texts))):
+        for position, i in enumerate(order):
+            scores[i] = scores.get(i, 0) + weight / (60 + position)
+    best = sorted(scores, key=lambda i: (-scores[i], -i))[:MAX_FOUND]
+    return [{**old[i], "player": old[i]["player"][:FOUND_CHARS], "reply": old[i]["reply"][:FOUND_CHARS]}
+            for i in sorted(best)]
 
 
 def recent_turns(view: dict) -> list[dict]:
     return [t for t in view["turns"] if t["n"] > view["summary"]["through"]]
 
 
-def _facts(view: dict, query: str) -> list[dict]:
-    facts = view["facts"]
-    if len(facts) <= MAX_FACTS:
-        return facts
-    # 関係するもの、手で直したもの、新しいものの順に残す
-    order = [i for _, i in rank(query, [f["content"] for f in facts])]
+def pick_facts(facts: list[dict], query: str, chars: float, count: int | None = None) -> list[dict]:
+    """関係するもの、手で直したもの、新しいものの順に、chars 字と count 件に収まるだけ選ぶ。"""
+    order = rank(query, _fact_texts(facts))
     order += [i for i, f in enumerate(facts) if f["manual"]]
     order += range(len(facts) - 1, -1, -1)
-    kept = sorted(list(dict.fromkeys(order))[:MAX_FACTS])
-    return [facts[i] for i in kept]
+    kept = []
+    for i in list(dict.fromkeys(order))[:count]:
+        chars -= len(facts[i]["content"]) + len("、".join(facts[i]["knowers"])) + 25  # 25 は番号や見出しの分
+        if chars < 0:
+            break
+        kept.append(i)
+    return [facts[i] for i in sorted(kept)]
 
 
-def turn_prompt(view: dict, player: str) -> str:
-    """ターンごとに変わる部分。長すぎるときは、検索結果、古い直近の会話の順に減らす。"""
+def turn_prompt(view: dict, player: str, room: int | None = None) -> str:
+    """ターンごとに変わる部分。長すぎるときは、古い直近の会話から減らし、減らした分は検索で補う。"""
+    limit = PROMPT_CHARS if room is None else min(room, PROMPT_CHARS)
     recent = recent_turns(view)
-    old = [t for t in view["turns"] if t["n"] <= view["summary"]["through"]]
     query = player + "\n" + (recent[-1]["reply"] if recent else "")
-    # 今の発言を主に、直前の返事は同点を分ける程度に使う
-    texts = [t["player"] + "\n" + t["reply"] for t in old]
-    scores = dict((i, s) for s, i in rank(player, texts))
-    for score, i in rank(query, texts):
-        scores[i] = scores.get(i, 0) + score * 0.2
-    best = sorted(scores, key=lambda i: (-scores[i], -i))[:MAX_FOUND]
-    found = [{**old[i], "reply": old[i]["reply"][:FOUND_CHARS]} for i in sorted(best)]
     facts = "\n".join(
         f"- (ターン{f['source']}) {f['content']} [知っている人物: {'、'.join(f['knowers']) or 'なし'}]"
-        for f in _facts(view, query))
+        for f in pick_facts(view["facts"], query, limit * FACT_SHARE, MAX_FACTS))
 
     hidden = "\n".join(f"- {name} → {now}" for name, now in partly_known(view["story"]["characters"], view["turns"]))
 
@@ -164,8 +190,15 @@ def turn_prompt(view: dict, player: str) -> str:
             "この発言に続く場面を書いてください。",
         ]))
 
-    text = build()
-    while len(text) > PROMPT_CHARS and (found or len(recent) > 2):
-        (found or recent).pop(0)
+    count = MAX_FOUND
+    while True:
+        found = _search(view, view["turns"][:len(view["turns"]) - len(recent)], player, query)[:count]
         text = build()
-    return text
+        if len(text) <= limit:
+            return text
+        if len(recent) > MIN_RECENT or (not found and len(recent) > 2):
+            recent = recent[1:]
+        elif found:
+            count = len(found) - 1
+        else:
+            return text
