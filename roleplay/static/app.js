@@ -1,6 +1,9 @@
 const main = document.getElementById('main');
 const toast = document.getElementById('toast');
 
+/** 並べる中身から、出さないもの(null など)を除く。除かないと、null という文字が画面に出る。 */
+const shown = children => children.flat().filter(c => c !== null && c !== undefined && c !== false);
+
 /** 要素を作る。文字は必ずテキストとして入れるので、物語の内容が HTML として動くことはない。 */
 function h(tag, props = {}, ...children) {
   const [name, ...classes] = tag.split('.');
@@ -11,7 +14,7 @@ function h(tag, props = {}, ...children) {
     else if (key in el) el[key] = value;
     else el.setAttribute(key, value);
   }
-  el.append(...children.flat().filter(c => c !== null && c !== undefined && c !== false));
+  el.append(...shown(children));
   return el;
 }
 
@@ -218,8 +221,8 @@ async function storiesPage() {
   ];
 }
 
-const STORY_FIELDS = ['title', 'world', 'opening', 'player_role', 'mode', 'art_style'];
-const PERSON_FIELDS = ['name', 'alias', 'look', 'personality', 'voice', 'sample', 'goal', 'relations'];
+const STORY_FIELDS = ['title', 'world', 'opening', 'player_role', 'narrator_voice', 'narrator_length', 'mode', 'art_style', 'world_arc'];
+const PERSON_FIELDS = ['name', 'alias', 'look', 'personality', 'voice', 'length', 'sample', 'goal', 'relations', 'arc'];
 
 async function storyPage(id) {
   let story = { characters: [], rules: [], plot: [], mode: 'guide' };
@@ -310,9 +313,11 @@ async function storyPage(id) {
         }),
         item('性格・背景', 'personality', { rows: 2 }),
         item('口調', 'voice', { rows: 2 }),
+        item('台詞の量', 'length', { placeholder: '例: 1〜2文', note: '1回の返事で話す量。空欄なら場面しだい' }),
         item('台詞の例', 'sample', { rows: 2 }),
         item('目的', 'goal', { rows: 2 }),
         item('他の人物やプレーヤーとの関係', 'relations', { rows: 2 }),
+        item('変わるきっかけ', 'arc', { rows: 2, placeholder: '例: 主人公が妹の仇ではなく恩人だと知ったら、憎しみが崩れ、罪悪感から味方になる', note: '何を知るか、何が起きると、心境や態度がどう変わるか。空欄なら、遊んだ成り行きで変わる' }),
         item('この人物だけが知っていること', 'secrets', { rows: 2, note: '1行に1件' }));
       box.dataset.key = key;
       people.append(box);
@@ -353,14 +358,17 @@ const missing = (from, to) => from.rules.filter(r => !to.rules.some(x => same(x,
       item('世界観', 'world', { rows: 4, note: '時代、場所、状況' }),
       item('始まりの場面', 'opening', { rows: 4, required: true, note: '最初に表示する文章' }),
       item('プレーヤーの役', 'player_role', { note: '物語の中での立場。空欄でもよい' }),
+      item('語りの口調', 'narrator_voice', { placeholder: '例: 淡々とした短い文', note: '地の文だけに使う。台詞は人物ごとの口調のまま' }),
+      item('語りの量', 'narrator_length', { placeholder: '例: 300〜500字', note: '1回の返事での地の文の量。空欄なら台詞と合わせて150〜400字ほど' }),
       item('画風', 'art_style', { placeholder: '例: 淡い水彩', note: '表紙と人物の絵で共通に使う' }),
       h('span.soft', {}, '表紙'), pictures(''), painter,
+      item('世の中が変わるきっかけ', 'world_arc', { rows: 2, placeholder: '例: 神託が偽物だと広まったら、村人は教会を疑い始める', note: '何が起きると、世界や集団の考え方がどう変わるか。空欄でもよい' }),
       item('展開', 'plot', { rows: 4, note: '起こしたい出来事を順に、1行に1件' }),
       mark(h('label', {}, '展開の強さ', choose('mode', story.mode, MODES)), !same(story.mode, before?.mode)),
       h('h2', {}, '登場人物'), people, h('button', { type: 'button', onclick: () => addPerson() }, '登場人物を加える'),
       h('h2', {}, '規制'), rules, h('button', { type: 'button', onclick: () => addRule() }, '規制を加える'),
       h('div.bar', {}, h('button.main', {}, '保存する'), h('a.button', { href: '#/stories' }, '戻る'),
-        sessions > 0 && h('span.soft', {}, `始めているセッション ${sessions} 件の設定は変わりません。`)));
+        sessions > 0 && h('span.soft', {}, `始めているセッション ${sessions} 件に効くのは、絵、語りの口調と量、台詞の量だけです。`)));
     read = () => ({
       ...values(form, STORY_FIELDS),
       plot: lines(form.querySelector('[name=plot]').value),
@@ -722,6 +730,17 @@ async function openMemory(id) {
       h('div.row', {}, h('button.main', {}, '保存する'), h('button', { type: 'button', onclick: close }, 'やめる'))));
   }
 
+  function stateForm(s, holder) {
+    editing = true;
+    const close = () => { editing = false; return refresh(); };
+    holder.replaceChildren(h('form', { onsubmit: action(async event => {
+      await api('PUT', `${path}/states`, { subject: s.subject, text: new FormData(event.target).get('text') });
+      await close();
+    }) },
+      field(`${s.label}の今`, 'text', s.history.at(-1)?.text, { rows: 3, maxLength: 500, note: '空欄なら設定のままに戻る' }),
+      h('div.row', {}, h('button.main', {}, '保存する'), h('button', { type: 'button', onclick: close }, 'やめる'))));
+  }
+
   async function refresh() {
     const m = await api('GET', `${path}/memory`);
     if (editing || !box.isConnected) return;
@@ -739,6 +758,18 @@ async function openMemory(id) {
         !m.busy && m.pending > 0 && button('今すぐ読み直す', async () => { await api('POST', `${path}/memory/update`); await refresh(); })),
       ...(m.error ? [h('p.bad', {}, `前回の更新に失敗しました。次の機会にやり直します。${m.error}`)] : []),
       h('h2', {}, 'あらすじ'), h('p.soft', {}, m.summary ? '古い会話をまとめたものです。' : '会話が長くなると、古い部分がここにまとまります。'), summary, saveSummary,
+      h('h2', {}, '心境と世の中の変化'), h('p.soft', {}, '設定より優先して返事に使います。会話を読み直したときに、変わった分だけ加わります。'),
+      ...m.states.map(s => {
+        const now = s.history.at(-1);
+        const past = s.history.slice(0, -1).toReversed();
+        const note = v => h('span.soft', {}, ` ターン ${v.source}${v.reason ? ` / ${v.reason}` : ''}${v.manual ? ' / 手で修正' : ''}`);
+        const holder = h('div.fact', {}, h('div.row', {}, h('b', {}, s.label),
+          h('button.plain.push', { type: 'button', onclick: () => stateForm(s, holder) }, '直す')),
+          h('p', {}, now?.text || h('span.soft', {}, '始めたときの設定のまま'), now ? note(now) : ''),
+          past.length ? h('details', {}, h('summary.soft', {}, `前の状態 ${past.length} 件`),
+            h('ul.known', {}, past.map(v => h('li', {}, v.text || '設定のまま', note(v))))) : '');
+        return holder;
+      }),
       h('h2', {}, `事実 ${m.facts.length} 件`),
       ...m.facts.toReversed().map(f => {
         const holder = h('div.fact', {}, h('p', {}, f.content), h('div.row', {},
@@ -771,7 +802,7 @@ async function render() {
   } catch (error) { content = [h('p.empty', {}, error.message)]; }
   if (token !== page) return;
   document.body.classList.toggle('chatting', kind === 'session');
-  main.replaceChildren(...content.flat());
+  main.replaceChildren(...shown(content));
 }
 addEventListener('hashchange', () => { scrollTo(0, 0); render(); });
 loadLLM();

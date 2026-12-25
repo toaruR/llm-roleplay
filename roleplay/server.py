@@ -57,6 +57,9 @@ class App:
             "summary": view["summary"]["text"], "facts": view["facts"], "error": view["memory_error"],
             "busy": self.keeper.busy(id), "pending": view["last"] - max(view["remembered"], 0),
             "characters": [c["name"] for c in view["story"]["characters"]],
+            "states": [{"subject": subject, "label": subject or memory.WORLD,
+                        "history": [s for s in view["states"] if s["subject"] == subject]}
+                       for subject in ["", *(c["name"] for c in view["story"]["characters"])]],
             "plot": [{"text": text, "done": i in view["beats"]} for i, text in enumerate(plot)],
         }
 
@@ -322,6 +325,12 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             self.app.release(id)
 
+    def heart(self, id, *, body, **_):
+        subject = body.get("subject")
+        if subject != "" and subject not in [c["name"] for c in self.app.store.view(id)["story"]["characters"]]:
+            raise Invalid("心境を直す人物が見つかりません。")
+        self.app.store.edit_state(id, subject, _message(body, "text", 500, empty=True))
+
     def fact(self, id, fact_id=None, *, body, **_):
         knowers = body.get("knowers")
         if not isinstance(knowers, list) or not all(isinstance(k, str) and k.strip() for k in knowers):
@@ -365,6 +374,7 @@ ROUTES = [
     ("POST", "/api/sessions" + ID + "/memory/update", lambda h, id, **_: h.app.keeper.request(id, force=True)),
     ("PUT", "/api/sessions" + ID + "/summary",
      lambda h, id, body, **_: h.app.store.edit_summary(id, _message(body, "text", 8000, empty=True))),
+    ("PUT", "/api/sessions" + ID + "/states", Handler.heart),
     ("POST", "/api/sessions" + ID + "/facts", Handler.fact),
     ("PUT", "/api/sessions" + ID + "/facts" + ID, Handler.fact),
     ("DELETE", "/api/sessions" + ID + "/facts" + ID,

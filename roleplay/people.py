@@ -5,7 +5,7 @@
 
 import re
 
-from .stories import PLAYER
+from .instructions import USER
 
 MAX_LINES = 3
 KINDS = ("ァ-ヺー", "一-鿿々", "A-Za-z")
@@ -92,7 +92,7 @@ def known(index: int, characters: list[dict], turns: list[dict], facts: list[dic
     return {
         "name": labels[index],
         "facts": [{"n": f["source"], "text": hide(f["content"])} for f in facts
-                  if PLAYER in f["knowers"] and any(_mentions(g, f["content"]) for g in own)],
+                  if USER in f["knowers"] and any(_mentions(g, f["content"]) for g in own)],
         "first": first,
         "speech": speech[-MAX_LINES:],
     }

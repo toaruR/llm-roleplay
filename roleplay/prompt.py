@@ -6,8 +6,8 @@ import unicodedata
 from collections import Counter
 from functools import lru_cache
 
+from .instructions import USER, instruction
 from .people import partly_known
-from .stories import PLAYER
 
 MAX_FACTS = 80
 FACT_SHARE = 0.4  # 渡せる量のうち、事実に使ってよい割合
@@ -15,46 +15,6 @@ MAX_FOUND = 3
 FOUND_CHARS = 700
 MIN_RECENT = 4  # 検索結果を減らしてでも残す、直近のターン数
 PROMPT_CHARS = 40_000
-
-MODE_RULES = {
-    "guide": "プレーヤーの行動を優先しながら、下の出来事が起きる方向へ自然に寄せる。無理に起こさない。順番は前後してよい。",
-    "must": "間は自由でよいが、下の出来事を順番どおりに必ず起こす。飛ばしたり、順番を入れ替えたりしない。"
-            "次に起こすのは、まだ起きていない先頭の出来事だけ。前の出来事や始まりの場面から 3〜6 ターンほど空け、"
-            "その間はプレーヤーのしていることを描き、流れに合うところで起こす。立て続けに起こさない。",
-}
-
-NARRATOR = f"""あなたはロールプレイの語り手です。地の文と、すべての登場人物の台詞を日本語で書きます。
-{PLAYER}は物語の中で自由に振る舞います。その言動を受け止め、世界と登場人物の反応を返してください。
-
-# 語り方
-- {PLAYER}の台詞、行動、気持ち、選択を勝手に書かない。{PLAYER}が動ける余地を残して止める。
-  今回の発言は既に画面に出ているので、その中の台詞を繰り返さず、続きから書く。
-- 今回の発言では、「」の中が{PLAYER}の台詞、それ以外は行動。「」がなくても、話しかける言葉だと分かるものは台詞として読む。
-- 「{PLAYER}の内心」は、口にも顔にも出していない考えや気持ち。登場人物は誰も気づかない。内心に答える、言い当てる、
-  内心を知っているような台詞や仕草をする、のどれも書かない。地の文の雰囲気に、それとなく映すだけにする。
-- 地の文は{PLAYER}の視点で書く。{PLAYER}に見えるもの、聞こえるもの、既に知っていることだけを書く。
-  登場人物の過去、考え、気持ち、目的、嘘は、設定にあっても地の文で説明しない。表情、仕草、声、台詞など、
-  外から分かる形で表す。{PLAYER}のいない場所の出来事は書かない。{PLAYER}を指すときは「あなた」と書く。
-- 台詞は 名前「台詞」 の形で書き、地の文とは行を分ける。その場にいる人物だけが話す。
-  名前は「登場人物」の見出しどおりに書き、省略しない。ただし、次の人物は除く。
-- 「名前がすべては分かっていない人物」に載っている人物は、地の文でも台詞の前でも、→ の右の書き方だけを使う。
-  {PLAYER}にまだ伝わっていない名前は、姓だけ、名だけでも書かない。
-  名乗る、誰かに名前を呼ばれるなどで名前が台詞に出たら、その後は、台詞に出た部分だけで書く。
-  「山田だ」と名乗ったなら、同じ返事の続きから「山田」と書き、下の名前は付けない。
-  名前は隠し続けず、初対面の会話の自然な流れで伝える。{PLAYER}に尋ねられたら、隠す事情がない限り名乗らせる。
-- 登場人物の性格と口調を守り、互いに混ぜない。全員を毎回話させる必要はない。
-- 1回の返事は 150〜400 字を目安にし、場面を少しだけ進める。同じ言い回しや展開を繰り返さない。
-- 記号での装飾、見出し、箇条書き、選択肢の提示、設定やルールの説明はしない。物語の文章だけを書く。
-
-# 記憶の扱い
-- 「覚えていること」と「あらすじ」は、実際に起きた出来事として必ず守る。食い違うときは、新しいターンのほうを正しいとする。
-- 各事実には、知っている人物が付いている。知らない人物には、その内容を話させない。知っているような素振りもさせない。
-- 登場人物が事実を知るのは、その場にいたとき、誰かに聞いたとき、自分で気づいたときだけ。
-- 記憶にない過去のことを聞かれたら、作り話で断定せず、覚えていない、知らないと答えさせる。
-
-# 規制
-- 規制は最優先で守る。展開と食い違うときも、規制を優先する。
-- {PLAYER}が制限に反する行動をしたら、断りや説明はせず、物語の中の失敗や障害として描く。"""
 
 
 def _block(title: str, text: str) -> str:
@@ -78,18 +38,43 @@ def system_prompt(view: dict) -> str:
         player.append("- 立場と人物像が食い違うときは、立場を優先する。")
     rules = [f"- [{r['target']} / {r['kind']}] {r['text']}" for r in story["rules"]]
     return "\n\n".join(filter(None, [
-        NARRATOR, f"# 物語\n題名: {story['title']}", _block("世界観", story["world"]),
-        _block("登場人物", "\n\n".join(people)), _block(PLAYER, "\n".join(player)),
+        instruction("narrator"), f"# 物語\n題名: {story['title']}", _block("世界観", story["world"]),
+        _block("登場人物", "\n\n".join(people)), _block(USER, "\n".join(player)),
         _block("この物語の規制", "\n".join(rules)),
     ]))
 
 
+def states_now(view: dict) -> dict[str, dict]:
+    """人物ごとの今の心境と、今の世の中(目印は空)。始めたときから変わっていないものは含めない。"""
+    latest = {s["subject"]: s for s in view["states"]}
+    return {subject: s for subject, s in latest.items() if s["text"]}
+
+
+def _hearts(view: dict, known: dict) -> str:
+    """心境と世の中の今と、この先に変わるきっかけ。設定と食い違うので、設定より後ろで渡す。"""
+    story, now = view["story"], states_now(view)
+    parts = []
+    for subject, label, arc in [("", "世の中", story.get("world_arc")),
+                                *((p["name"], known.get(p["name"], p["name"]), p.get("arc")) for p in story["characters"])]:
+        if subject in now or arc:
+            state = now.get(subject)
+            parts.append(f"## {label}\n- 今: " + (f"{state['text']}(ターン{state['source']}から)" if state else "設定のまま")
+                         + (f"\n- 変わるきっかけ: {arc}" if arc else ""))
+    return "\n".join(parts)
+
+
+def _manner(story: dict, known: dict) -> str:
+    """口調と文章量。設定の中に置くと守られにくいので、返事を書く直前に渡す。"""
+    lines = [("地の文の口調", story.get("narrator_voice")), ("地の文の量(返事全体の合計)", story.get("narrator_length"))]
+    lines += [(f"{known.get(p['name'], p['name'])}の台詞の量", p.get("length")) for p in story["characters"]]
+    return "\n".join(f"- {label}: {text}" for label, text in lines if text)
+
+
 def _plot(view: dict) -> str:
     story = view["story"]
-    if story["mode"] not in MODE_RULES or not story["plot"]:
+    if story["mode"] == "seed" or not story["plot"]:
         return ""
-    lines = [MODE_RULES[story["mode"]],
-             "直近の会話で既に起きた出来事は、印がなくても繰り返さない。まだの出来事を、先に明かさない。"]
+    lines = [instruction(f"plot_{story['mode']}")]
     for i, beat in enumerate(story["plot"]):
         lines.append(f"{i + 1}. [{'済み' if i in view['beats'] else 'まだ'}] {beat}")
     return "\n".join(lines)
@@ -117,7 +102,7 @@ def split_thoughts(text: str) -> tuple[str, str]:
 def _said(text: str) -> str:
     """プレーヤーの発言を、内心を分けて書く。"""
     shown, thoughts = split_thoughts(text)
-    return (shown or "(何も言わず、何もしない)") + (f"\n{PLAYER}の内心(誰にも伝わらない): {thoughts}" if thoughts else "")
+    return (shown or "(何も言わず、何もしない)") + (f"\n{USER}の内心(誰にも伝わらない): {thoughts}" if thoughts else "")
 
 
 def transcript(turns: list[dict], thoughts: bool = False) -> str:
@@ -127,7 +112,7 @@ def transcript(turns: list[dict], thoughts: bool = False) -> str:
         parts.append(f"[ターン{turn['n']}]")
         player = _said(turn["player"]) if thoughts and turn["player"] else split_thoughts(turn["player"])[0]
         if player:
-            parts.append(f"{PLAYER}: {player}")
+            parts.append(f"{USER}: {player}")
         parts.append(turn["reply"])
     return "\n".join(parts)
 
@@ -206,7 +191,10 @@ def turn_prompt(view: dict, player: str, room: int | None = None) -> str:
         f"- (ターン{f['source']}) {f['content']} [知っている人物: {'、'.join(f['knowers']) or 'なし'}]"
         for f in pick_facts(view["facts"], query, limit * FACT_SHARE, MAX_FACTS))
 
-    hidden = "\n".join(f"- {name} → {now}" for name, now in partly_known(view["story"]["characters"], view["turns"]))
+    known = dict(partly_known(view["story"]["characters"], view["turns"]))
+    hidden = "\n".join(f"- {name} → {now}" for name, now in known.items())
+    hearts = _block("心境と世の中の今(設定より優先)", _hearts(view, known))
+    manner = _block("今回の返事の書き方(必ず守る)", _manner(view["story"], known))
 
     def build() -> str:
         return "\n\n".join(filter(None, [
@@ -216,7 +204,9 @@ def turn_prompt(view: dict, player: str, room: int | None = None) -> str:
             _block("覚えていること", facts),
             _block("関係しそうな過去の会話(抜粋)", transcript(found)),
             _block("直近の会話", transcript(recent)),
-            f"# 今回の{PLAYER}の発言\n{_said(player)}",
+            f"# 今回の{USER}の発言\n{_said(player)}",
+            hearts,
+            manner,
             "この発言に続く場面を書いてください。",
         ]))
 

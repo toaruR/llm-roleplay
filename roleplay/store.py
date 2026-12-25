@@ -46,6 +46,12 @@ CREATE TABLE IF NOT EXISTS memory_runs (
 CREATE TABLE IF NOT EXISTS beats (
   session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
   beat INTEGER NOT NULL, turn INTEGER NOT NULL, PRIMARY KEY (session_id, beat));
+CREATE TABLE IF NOT EXISTS states (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  subject TEXT NOT NULL, text TEXT NOT NULL, reason TEXT NOT NULL,
+  manual INTEGER NOT NULL, turn INTEGER NOT NULL, source INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS states_session ON states(session_id);
 CREATE TABLE IF NOT EXISTS images (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   story_id INTEGER NOT NULL REFERENCES stories(id) ON DELETE CASCADE,
@@ -65,6 +71,19 @@ class Conflict(Exception):
 
 def _dump(value) -> str:
     return json.dumps(value, ensure_ascii=False)
+
+
+def _with_manner(mine: dict, now: dict | None) -> dict:
+    """写し取った設定のうち、語りの口調と文章量だけを、物語の今の内容にする。物語が消えていれば写しのまま使う。"""
+    if now is None:
+        return mine
+    by_key = {p["key"]: p for p in now["characters"]}
+    by_name = {p["name"]: p for p in now["characters"]}  # 目印ができる前に始めたセッションでは、名前で探す
+    people = []
+    for person in mine["characters"]:
+        same = by_key.get(person["key"]) if "key" in person else by_name.get(person["name"])
+        people.append({**person, "length": same.get("length", "")} if same else person)
+    return {**mine, **{k: now.get(k, "") for k in ("narrator_voice", "narrator_length")}, "characters": people}
 
 
 class Store:
@@ -280,6 +299,7 @@ class Store:
             session = db.execute("SELECT * FROM sessions WHERE id = ?", (id,)).fetchone()
             if not session:
                 raise NotFound
+            now = db.execute("SELECT data FROM stories WHERE id = ?", (session["story_id"],)).fetchone()
             last = db.execute("SELECT max(n) FROM turns WHERE session_id = ?", (id,)).fetchone()[0]
             at = last if at is None else at
             turns = db.execute("SELECT n, player, reply FROM turns WHERE session_id = ? AND n <= ? ORDER BY n",
@@ -295,15 +315,19 @@ class Store:
                                  (id, at)).fetchone()[0]
             beats = db.execute("SELECT beat FROM beats WHERE session_id = ? AND turn <= ? ORDER BY beat",
                                (id, at)).fetchall()
+            states = db.execute("SELECT id, subject, text, reason, manual, source FROM states "
+                                "WHERE session_id = ? AND turn <= ? ORDER BY id", (id, at)).fetchall()
         return {
             "id": id, "profile_id": session["profile_id"], "title": session["title"], "epoch": session["epoch"],
             "memory_error": session["memory_error"],
-            "story": json.loads(session["story"]), "profile": json.loads(session["profile"]),
+            "story": _with_manner(json.loads(session["story"]), now and json.loads(now["data"])), "profile": json.loads(session["profile"]),
             "last": at, "turns": [dict(t) for t in turns],
             "facts": [{**dict(f), "knowers": json.loads(f["knowers"]), "terms": json.loads(f["terms"])} for f in facts],
             "summary": dict(summary) if summary else {"text": "", "through": -1, "turn": 0},
             "remembered": -1 if through is None else through,
             "beats": [b["beat"] for b in beats],
+            # 人物の心境と世の中の移り変わり。subject は人物の名前で、世の中なら空。後のものほど新しい
+            "states": [dict(s) for s in states],
         }
 
     def facts_by(self, id: int, at: int) -> list[dict]:
@@ -352,6 +376,7 @@ class Store:
         db.execute("DELETE FROM summaries WHERE session_id = ? AND turn > ?", (id, to))
         db.execute("DELETE FROM memory_runs WHERE session_id = ? AND through > ?", (id, to))
         db.execute("DELETE FROM beats WHERE session_id = ? AND turn > ?", (id, to))
+        db.execute("DELETE FROM states WHERE session_id = ? AND turn > ?", (id, to))
         # 裏で動いている記憶の更新が、消えたターンの内容を書き込まないようにする
         db.execute("UPDATE sessions SET epoch = epoch + 1, memory_error = '' WHERE id = ?", (id,))
 
@@ -383,10 +408,18 @@ class Store:
             db.execute("INSERT INTO summaries (session_id, text, through, turn) VALUES (?,?,?,?)",
                        (id, text, row["through"] if row else -1, last))
 
-    def remember(self, id: int, epoch: int, through: int, facts, changed, learned, beats) -> None:
+    def edit_state(self, id: int, subject: str, text: str) -> None:
+        """手で直した心境。空なら設定のままに戻す。"""
+        with self._open(write=True) as db:
+            last = self._guard(db, id)
+            db.execute("INSERT INTO states (session_id, subject, text, reason, manual, turn, source) VALUES (?,?,?,'',1,?,?)",
+                       (id, subject, text, last, last))
+
+    def remember(self, id: int, epoch: int, through: int, facts, changed, learned, beats, shifts=()) -> None:
         """through ターン目までを読んで得た記憶を加える。
 
         facts: [(内容, 知っている人物, 起きたターン, 検索用の言葉)]、changed: [事実の id]、learned: {事実の id: 加わった人物}
+        shifts: [(人物の名前か空, 新しい心境, 理由, 起きたターン, もとにした心境の id か None)]
         """
         with self._open(write=True) as db:
             self._guard(db, id, epoch)
@@ -411,6 +444,12 @@ class Store:
                 self._add_fact(db, id, content, knowers, through, source=source, terms=terms)
             for beat in beats:
                 db.execute("INSERT OR IGNORE INTO beats VALUES (?,?,?)", (id, beat, through))
+            for subject, text, reason, source, based_on in shifts:
+                latest = db.execute("SELECT max(id) FROM states WHERE session_id = ? AND subject = ?",
+                                    (id, subject)).fetchone()[0]
+                if latest == based_on:  # 読んでいる間に手で直されていたら、直したほうを残す
+                    db.execute("INSERT INTO states (session_id, subject, text, reason, manual, turn, source) "
+                               "VALUES (?,?,?,?,0,?,?)", (id, subject, text, reason, through, source))
             db.execute("INSERT INTO memory_runs VALUES (?,?)", (id, through))
             db.execute("UPDATE sessions SET memory_error = '' WHERE id = ?", (id,))
 

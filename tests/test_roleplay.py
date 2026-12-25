@@ -9,7 +9,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
 
-from roleplay import images, memory, people, prompt, stories
+from roleplay import images, instructions, memory, people, prompt, stories
 from roleplay.llm import Claude, LLMError, LMStudio, Switch
 from roleplay.server import App, make_server
 from roleplay.store import Conflict, NotFound, Store
@@ -185,6 +185,36 @@ class StoreTest(Base):
 
 
 class PromptTest(Base):
+    def test_voice_and_length_of_narrator_and_people(self):
+        view = self.store.view(self.id)
+        self.assertNotIn("書き方", prompt.turn_prompt(view, "やあ"))
+        people = [{"name": "ミオ", "length": "ひと言だけ"}, {"name": "ガク", "alias": "大男", "length": "3文"}, {"name": "ソラ"}]
+        view["story"] = stories.clean_story({**STORY, "narrator_voice": "講談調", "narrator_length": "300字", "characters": people})
+        text = prompt.turn_prompt(view, "やあ")
+        self.assertIn("# 今回の返事の書き方(必ず守る)\n- 地の文の口調: 講談調\n- 地の文の量(返事全体の合計): 300字\n"
+                      "- ミオの台詞の量: ひと言だけ\n- 大男の台詞の量: 3文\n\nこの発言に続く", text)
+        for key in ("narrator_voice", "narrator_length"):  # 前の版で始めたセッション
+            del view["story"][key]
+        self.assertNotIn("地の文の", prompt.turn_prompt(view, "やあ"))
+
+    def test_running_session_follows_only_voice_and_length(self):
+        def edit(**change):
+            story = self.store.stories()[0]
+            for person, extra in zip(story["characters"], change.pop("people", [])):
+                person.update(extra)
+            self.store.save_story(stories.clean_story({**story, **change}), self.story)
+            return self.store.view(self.id)["story"]
+
+        before = self.store.view(self.id)["story"]
+        after = edit(world="砂漠", narrator_voice="講談調", people=[{"name": "ミオン", "length": "ひと言", "voice": "変えた"}])
+        expected = json.loads(json.dumps(before))
+        expected["narrator_voice"], expected["characters"][0]["length"] = "講談調", "ひと言"
+        self.assertEqual(after, expected)
+        self.assertEqual(edit(narrator_voice="", people=[{"length": ""}]), before)
+        edit(narrator_voice="講談調", characters=[])
+        self.store.delete_story(self.story)
+        self.assertEqual(self.store.view(self.id)["story"], before)
+
     def test_contains_settings_knowledge_and_plot_state(self):
         self.play("鍵を置く")
         self.remember(1, [("リンは鍵を置いた", ["プレーヤー", "ガク"])], beats=[0])
@@ -337,6 +367,67 @@ class MemoryTest(Base):
         with self.assertRaises(Conflict):
             memory.update(self.store, self.llm, self.id)
         self.assertNotIn("消えた話", self.contents())
+
+
+class HeartTest(Base):
+    def shift(self, subject, state, turn=1, reason="真実を知った"):
+        return {"subject": subject, "state": state, "reason": reason, "turn": turn}
+
+    def update(self, *shifts):
+        self.llm.answers = [{**EMPTY, "shifts": list(shifts)}]
+        memory.update(self.store, self.llm, self.id, force=True)
+
+    def now(self, at=None):
+        return {k: s["text"] for k, s in prompt.states_now(self.store.view(self.id, at)).items()}
+
+    def test_changes_are_recorded_and_used_in_the_reply(self):
+        self.assertNotIn("心境と世の中の今", prompt.turn_prompt(self.store.view(self.id), "x"))
+        self.play("1", "2")
+        self.update(self.shift("ミオ", "リンを信じている"), self.shift("世の中", "村は教会を疑う", 9),
+                    self.shift("リン", "主人公"), self.shift("知らない人", "x"), self.shift("ガク", " "))
+        self.assertEqual(self.now(), {"ミオ": "リンを信じている", "": "村は教会を疑う"})
+        text = prompt.turn_prompt(self.store.view(self.id), "x")
+        self.assertIn("# 心境と世の中の今(設定より優先)\n## 世の中\n- 今: 村は教会を疑う(ターン2から)\n"
+                      "## ミオ\n- 今: リンを信じている(ターン1から)\n\nこの発言に続く", text)
+        self.play("3")
+        self.update(self.shift("ミオ", "リンを信じている", 3))  # 同じ内容なら加えない
+        self.assertIn("- 今: リンを信じている", self.llm.prompts[-1][1])
+        self.assertEqual(len(self.store.view(self.id)["states"]), 2)
+
+    def test_rewind_brings_back_the_old_heart(self):
+        self.play("1")
+        self.update(self.shift("ミオ", "憎い"))
+        self.play("2")
+        self.update(self.shift("ミオ", "悔いている", 2))
+        self.assertEqual((self.now(), self.now(1)), ({"ミオ": "悔いている"}, {"ミオ": "憎い"}))
+        self.store.rewind(self.id, 1)
+        self.assertEqual(self.now(), {"ミオ": "憎い"})
+        self.store.rewind(self.id, 0)
+        self.assertEqual(self.now(), {})
+
+    def test_manual_edit_wins_over_running_update(self):
+        self.play("1")
+        self.llm.hook = lambda: self.store.edit_state(self.id, "ミオ", "手で直した")
+        self.update(self.shift("ミオ", "AI の案"))
+        self.assertEqual(self.now(), {"ミオ": "手で直した"})
+        self.llm.hook = None
+        self.play("2")
+        self.update(self.shift("ミオ", "その後の変化", 2))
+        self.assertEqual(self.now(), {"ミオ": "その後の変化"})
+        self.store.edit_state(self.id, "ミオ", "")
+        self.assertEqual(self.now(), {})
+
+    def test_triggers_are_given_to_reply_and_memory(self):
+        people = [{"name": "ミオ", "alias": "若い女", "relations": "リンを憎む", "arc": "恩人と知れば悔いる"}, {"name": "ガク"}]
+        story = stories.clean_story({**STORY, "rules": [], "characters": people, "world_arc": "神託が嘘なら荒れる"})
+        self.id = self.store.start(self.profile, self.store.save_story(story))
+        text = prompt.turn_prompt(self.store.view(self.id), "x")
+        self.assertIn("## 世の中\n- 今: 設定のまま\n- 変わるきっかけ: 神託が嘘なら荒れる\n"
+                      "## 若い女\n- 今: 設定のまま\n- 変わるきっかけ: 恩人と知れば悔いる\n\n", text)
+        self.play("1")
+        self.update(self.shift("若い女", "悔いている"))
+        self.assertEqual(self.now(), {"ミオ": "悔いている"})
+        self.assertIn("## ミオ\n- 元の関係: リンを憎む\n- 変わるきっかけ: 恩人と知れば悔いる\n- 今: 元のまま", self.llm.prompts[-1][1])
 
 
 class StoryTest(unittest.TestCase):
@@ -528,6 +619,24 @@ class ImageTest(Base):
         with self.assertRaises(NotFound):
             self.store.add_image(999, "", PNG, "png", "")
         self.assertEqual(self.files(), [PNG + b"2"])
+
+
+class InstructionTest(unittest.TestCase):
+    def test_every_file_is_used_and_can_be_changed(self):
+        code = "".join(p.read_text(encoding="utf-8") for p in Path(instructions.__file__).parent.glob("*.py"))
+        for path in instructions.FOLDER.glob("*.md"):
+            self.assertTrue(f'"{path.stem}"' in code or f"'{path.stem}'" in code or path.stem in ("plot_guide", "plot_must"), path.name)
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(instructions, "FOLDER", Path(folder)):
+            path = Path(folder, "a.md")
+            path.write_text("{USER}と\n{ORDER}\n{SCENE}", encoding="utf-8")
+            self.assertEqual(instructions.instruction("a", ORDER="", SCENE="{USER}{X}"), "プレーヤーと\n{USER}{X}")
+            path.write_text("直した", encoding="utf-8")
+            self.assertEqual(instructions.instruction("a"), "直した")
+            path.write_text("{PLAYER}", encoding="utf-8")
+            with self.assertRaisesRegex(LLMError, "a.md .*PLAYER"):
+                instructions.instruction("a")
+            with self.assertRaisesRegex(LLMError, "b.md"):
+                instructions.instruction("b")
 
 
 class PainterTest(unittest.TestCase):
@@ -760,6 +869,10 @@ class ServerTest(Base):
         self.assertEqual(data["facts"][-1]["content"], "足した")
         self.assertEqual(self.call("DELETE", f"/api/sessions/{id}/facts/{data['facts'][-1]['id']}")[0], 200)
         self.assertEqual(self.call("PUT", f"/api/sessions/{id}/summary", {"text": "書いた"})[0], 200)
+        self.assertEqual(self.call("PUT", f"/api/sessions/{id}/states", {"subject": "ガク", "text": "疑う"})[0], 200)
+        self.assertEqual(self.call("PUT", f"/api/sessions/{id}/states", {"subject": "誰か", "text": "x"})[0], 400)
+        states = json.loads(self.call("GET", f"/api/sessions/{id}/memory")[1])["states"]
+        self.assertEqual([(s["label"], len(s["history"])) for s in states], [("世の中", 0), ("ミオ", 0), ("ガク", 1)])
         self.assertEqual(self.call("DELETE", f"/api/sessions/{id}")[0], 200)
         self.assertEqual(self.call("GET", f"/api/sessions/{id}")[0], 404)
 
