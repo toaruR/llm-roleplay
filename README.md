@@ -3,6 +3,10 @@
 LLM でロールプレイを楽しむプロジェクトです。
 物語と登場人物を決めておき、その中で自由に振る舞うと、LLM が語りと登場人物の台詞を返します。前の出来事を覚えていて、続きに反映します。
 
+<img src="docs/assets/chat.png" width="640" alt="会話の画面。手紙を渡すと、主人公を憎んでいた女騎士が言葉を失う">
+
+会話の内容は、画面を見せるための見本です。
+
 今は最小版で、使える LLM は claude と、LM Studio で動かす手元の LLM です。全体の仕様は [docs/spec/specification.md](docs/spec/specification.md) にあります。
 
 ## 始め方
@@ -53,6 +57,10 @@ python -m roleplay
 
 物語の編集画面の「変わるきっかけ」に、「主人公が妹の恩人だと知ったら、憎しみが崩れて味方になる」のように書きます。書かなくても、重い出来事があれば変わります。遊んでいる間の変化は、チャットの「記憶」で確かめて直せます。
 
+| きっかけを書く | 変化を確かめて直す |
+|---|---|
+| <img src="docs/assets/story.png" width="400" alt="物語の編集画面。登場人物の「変わるきっかけ」を書く欄がある"> | <img src="docs/assets/memory.png" width="400" alt="記憶の画面。登場人物の今の心境と、変わった理由が並ぶ"> |
+
 ### 指示文を直す
 
 LLM への指示文は `roleplay/prompts/` にあり、書き換えると次の呼び出しから効きます。返事の書き方は `narrator.md`、物語の下書きは `story_draft.md` と `story_items.md` です。`{USER}` は「プレーヤー」に置き換わります。ほかのファイルは[仕様](docs/spec/specification.md)の「指示文」にあります。
@@ -82,3 +90,7 @@ LM Studio 0.4 以降でサーバーを動かし、画面の右上の「接続」
 ```powershell
 python -m unittest
 ```
+
+## ライセンス
+
+[MIT License](LICENSE)
