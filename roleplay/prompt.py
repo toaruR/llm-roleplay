@@ -13,6 +13,7 @@ MAX_FACTS = 80
 FACT_SHARE = 0.4  # 渡せる量のうち、事実に使ってよい割合
 MAX_FOUND = 3
 FOUND_CHARS = 700
+ANSWER_CHARS = 3000  # 質問への答えのうち、新しいものから渡す量
 MIN_RECENT = 4  # 検索結果を減らしてでも残す、直近のターン数
 PROMPT_CHARS = 40_000
 
@@ -21,24 +22,25 @@ def _block(title: str, text: str) -> str:
     return f"# {title}\n{text}" if text else ""
 
 
-def system_prompt(view: dict) -> str:
-    """ターンごとに変わらない部分。"""
+def system_prompt(view: dict, ask: bool = False) -> str:
+    """ターンごとに変わらない部分。ask なら質問に答える役にし、ネタバレになる人物の設定を渡さない。"""
     story, profile = view["story"], view["profile"]
     people = []
     for person in story["characters"]:
         lines = [f"## {person['name']}"]
         for key, label in (("look", "外見"), ("personality", "性格・背景"), ("voice", "口調"), ("sample", "台詞の例"),
                            ("goal", "目的"), ("relations", "関係")):
-            if person.get(key):  # 前の版で始めたセッションには、ない項目がある
+            if person.get(key) and (key == "look" or not ask):  # 前の版で始めたセッションには、ない項目がある
                 lines.append(f"- {label}: {person[key]}")
         people.append("\n".join(lines))
     player = [f"- {label}: {text}" for label, text in (
         ("物語の中での立場", story["player_role"]), ("名前", profile["name"]), ("人物像", profile["persona"])) if text]
     if player:
         player.append("- 立場と人物像が食い違うときは、立場を優先する。")
-    rules = [f"- [{r['target']} / {r['kind']}] {r['text']}" for r in story["rules"]]
+    names = {p["name"] for p in story["characters"]}
+    rules = [f"- [{r['target']} / {r['kind']}] {r['text']}" for r in story["rules"] if not (ask and r["target"] in names)]
     return "\n\n".join(filter(None, [
-        instruction("narrator"), f"# 物語\n題名: {story['title']}", _block("世界観", story["world"]),
+        instruction("ask" if ask else "narrator"), f"# 物語\n題名: {story['title']}", _block("世界観", story["world"]),
         _block("登場人物", "\n\n".join(people)), _block(USER, "\n".join(player)),
         _block("この物語の規制", "\n".join(rules)),
     ]))
@@ -80,37 +82,40 @@ def _plot(view: dict) -> str:
     return "\n".join(lines)
 
 
-# 台詞の「」か、内心の（）。内心は、閉じ忘れたら最後までとみなし、台詞や行動として漏れないようにする。
+# 台詞の「」か、展開の指示の【展開：】か、内心の（）。指示と内心は、閉じ忘れたら最後までとみなし、台詞や行動として漏れないようにする。
 # 画面の色分け(static/app.js の MARKS)と同じ形にしておく。
-MARKS = re.compile(r"「[^」]*」|[（(](?:[^（()）]|[（(][^（()）]*[）)])*(?:[）)]|$)")
+MARKS = re.compile(r"「[^」]*」|【展開[：:][^】]*(?:】|$)|[（(](?:[^（()）]|[（(][^（()）]*[）)])*(?:[）)]|$)")
 
 
-def split_thoughts(text: str) -> tuple[str, str]:
-    """プレーヤーの発言を、登場人物に伝わる部分と、内心に分ける。台詞の中の（）は台詞のまま残す。"""
-    thoughts = []
+def split_player(text: str) -> tuple[str, str, str]:
+    """プレーヤーの入力を、登場人物に伝わる部分、内心、展開の指示に分ける。台詞の中の記号は台詞のまま残す。"""
+    thoughts, leads = [], []
 
     def take(match: re.Match) -> str:
         if match[0][0] == "「":
             return match[0]
+        if match[0][0] == "【":
+            leads.append(re.sub(r"^【展開[：:]|】$", "", match[0]).strip())
+            return "\n"
         thoughts.append(re.sub(r"^[（(]|[）)]$", "", match[0]).strip())
         return "\n"
 
     shown = MARKS.sub(take, text)
-    return re.sub(r"\s*\n\s*", "\n", shown).strip(), " / ".join(t for t in thoughts if t)
+    return re.sub(r"\s*\n\s*", "\n", shown).strip(), " / ".join(t for t in thoughts if t), "\n".join(t for t in leads if t)
 
 
 def _said(text: str) -> str:
     """プレーヤーの発言を、内心を分けて書く。"""
-    shown, thoughts = split_thoughts(text)
+    shown, thoughts, _ = split_player(text)
     return (shown or "(何も言わず、何もしない)") + (f"\n{USER}の内心(誰にも伝わらない): {thoughts}" if thoughts else "")
 
 
 def transcript(turns: list[dict], thoughts: bool = False) -> str:
-    """会話の記録。内心は、頼まれたときだけ入れる。"""
+    """会話の記録。内心は、頼まれたときだけ入れる。展開の指示は、結果が返事に出ているので入れない。"""
     parts = []
     for turn in turns:
         parts.append(f"[ターン{turn['n']}]")
-        player = _said(turn["player"]) if thoughts and turn["player"] else split_thoughts(turn["player"])[0]
+        player = _said(turn["player"]) if thoughts and turn["player"] else split_player(turn["player"])[0]
         if player:
             parts.append(f"{USER}: {player}")
         parts.append(turn["reply"])
@@ -150,7 +155,7 @@ def _search(view: dict, old: list[dict], player: str, query: str) -> list[dict]:
 
     会話に出ない言い方で聞かれても、事実に付けた別の言い方から、その事実が生まれたターンにたどり着ける。
     """
-    texts = [split_thoughts(t["player"])[0] + "\n" + t["reply"] for t in old]
+    texts = [split_player(t["player"])[0] + "\n" + t["reply"] for t in old]
     place = {t["n"]: i for i, t in enumerate(old)}
     facts = [f for f in view["facts"] if f["source"] in place and f["source"] > 0]
     by_fact = list(dict.fromkeys(place[facts[i]["source"]] for i in rank(player, _fact_texts(facts))))
@@ -182,8 +187,22 @@ def pick_facts(facts: list[dict], query: str, chars: float, count: int | None = 
     return [facts[i] for i in sorted(kept)]
 
 
-def turn_prompt(view: dict, player: str, room: int | None = None, before: str = "", order: str = "") -> str:
-    """order があれば、前の返事 before を注文に合わせて書き直させる。
+def _answers(view: dict) -> str:
+    """語り手が質問に答えた内容。古いものから外す。"""
+    kept, chars = [], ANSWER_CHARS
+    for q in reversed(view["questions"]):
+        text = f"- 問い: {q['question']}\n  答え: {q['answer']}"
+        chars -= len(text)
+        if chars < 0:
+            break
+        kept.insert(0, text)
+    return "\n".join(kept)
+
+
+def turn_prompt(view: dict, player: str, room: int | None = None, before: str = "", order: str = "",
+                ask: bool = False) -> str:
+    """order があれば、前の返事 before を注文に合わせて書き直させる。ask なら、player は語り手への質問。
+    質問のときは、明かすなと指示しても LLM が秘密を話すので、プレーヤーが知らない事実、この先の展開、心境を渡さない。
 
     ターンごとに変わる部分。長すぎるときは、古い直近の会話から減らし、減らした分は検索で補う。"""
     limit = PROMPT_CHARS if room is None else min(room, PROMPT_CHARS)
@@ -191,27 +210,40 @@ def turn_prompt(view: dict, player: str, room: int | None = None, before: str = 
     query = player + "\n" + (recent[-1]["reply"] if recent else "")
     facts = "\n".join(
         f"- (ターン{f['source']}) {f['content']} [知っている人物: {'、'.join(f['knowers']) or 'なし'}]"
-        for f in pick_facts(view["facts"], query, limit * FACT_SHARE, MAX_FACTS))
+        for f in pick_facts([f for f in view["facts"] if not ask or USER in f["knowers"]], query, limit * FACT_SHARE, MAX_FACTS))
 
     known = dict(partly_known(view["story"]["characters"], view["turns"]))
     hidden = "\n".join(f"- {name} → {now}" for name, now in known.items())
     hearts = _block("心境と世の中の今(設定より優先)", _hearts(view, known))
     manner = _block("今回の返事の書き方(必ず守る)", _manner(view["story"], known))
 
+    answers = _block("語り手が答えた設定", _answers(view))
+    lead = "" if ask else split_player(player)[2]
+
+    ending = [
+        f"# 今回の質問\n{player}",
+        "この質問に答えてください。物語の続きは書かないでください。\n"
+        f"会話に出ておらず、{USER}の立場でも知らない真相は、「世界観」に書いてあっても明かさないでください。",
+    ] if ask else [
+        f"# 今回の{USER}の発言\n{_said(player)}",
+        order and _block("前に書いた返事(作り直す)", before),
+        hearts,
+        manner,
+        lead and _block("展開の指示(必ず起こす)", lead) + "\n\n" + instruction("reply_lead"),
+        _block("作り直しの注文(必ず守る)", order),
+        instruction("reply_again") if order else "この発言に続く場面を書いてください。",
+    ]
+
     def build() -> str:
         return "\n\n".join(filter(None, [
-            _block("展開", _plot(view)),
+            _block("展開", "" if ask else _plot(view)),
             _block("名前がすべては分かっていない人物", hidden),
             _block("あらすじ", view["summary"]["text"]),
             _block("覚えていること", facts),
             _block("関係しそうな過去の会話(抜粋)", transcript(found)),
             _block("直近の会話", transcript(recent)),
-            f"# 今回の{USER}の発言\n{_said(player)}",
-            order and _block("前に書いた返事(作り直す)", before),
-            hearts,
-            manner,
-            _block("作り直しの注文(必ず守る)", order),
-            instruction("reply_again") if order else "この発言に続く場面を書いてください。",
+            answers,
+            *ending,
         ]))
 
     count = MAX_FOUND

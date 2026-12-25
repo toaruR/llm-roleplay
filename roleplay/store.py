@@ -52,6 +52,11 @@ CREATE TABLE IF NOT EXISTS states (
   subject TEXT NOT NULL, text TEXT NOT NULL, reason TEXT NOT NULL,
   manual INTEGER NOT NULL, turn INTEGER NOT NULL, source INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS states_session ON states(session_id);
+CREATE TABLE IF NOT EXISTS questions (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  turn INTEGER NOT NULL, question TEXT NOT NULL, answer TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS questions_session ON questions(session_id);
 CREATE TABLE IF NOT EXISTS images (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   story_id INTEGER NOT NULL REFERENCES stories(id) ON DELETE CASCADE,
@@ -317,6 +322,8 @@ class Store:
                                (id, at)).fetchall()
             states = db.execute("SELECT id, subject, text, reason, manual, source FROM states "
                                 "WHERE session_id = ? AND turn <= ? ORDER BY id", (id, at)).fetchall()
+            questions = db.execute("SELECT id, turn, question, answer FROM questions "
+                                   "WHERE session_id = ? AND turn <= ? ORDER BY id", (id, at)).fetchall()
         return {
             "id": id, "profile_id": session["profile_id"], "title": session["title"], "epoch": session["epoch"],
             "memory_error": session["memory_error"],
@@ -328,6 +335,7 @@ class Store:
             "beats": [b["beat"] for b in beats],
             # 人物の心境と世の中の移り変わり。subject は人物の名前で、世の中なら空。後のものほど新しい
             "states": [dict(s) for s in states],
+            "questions": [dict(q) for q in questions],
         }
 
     def facts_by(self, id: int, at: int) -> list[dict]:
@@ -340,13 +348,13 @@ class Store:
         return [{**dict(r), "knowers": json.loads(r["knowers"])} for r in rows]
 
     def add_turn(self, id: int, n: int, epoch: int, player: str, reply: str) -> None:
-        """n ターン目として保存する。n 以降が既にあれば、そこまで戻してから置き換える。"""
+        """n ターン目として保存する。n 以降が既にあれば、そこまで戻してから置き換える。n ターン目でした質問は残す。"""
         with self._open(write=True) as db:
             last = self._guard(db, id, epoch)
             if n < 1 or n > last + 1:
                 raise Conflict
             if n <= last:
-                self._rewind(db, id, n - 1)
+                self._rewind(db, id, n - 1, asked=n)
             db.execute("INSERT INTO turns VALUES (?,?,?,?)", (id, n, player, reply))
             db.execute("UPDATE sessions SET updated_at = ? WHERE id = ?", (time.time(), id))
 
@@ -369,7 +377,7 @@ class Store:
         return row["last"]
 
     @staticmethod
-    def _rewind(db, id: int, to: int) -> None:
+    def _rewind(db, id: int, to: int, asked: int | None = None) -> None:
         db.execute("DELETE FROM turns WHERE session_id = ? AND n > ?", (id, to))
         db.execute("DELETE FROM facts WHERE session_id = ? AND turn > ?", (id, to))
         db.execute("UPDATE facts SET ended = NULL WHERE session_id = ? AND ended > ?", (id, to))
@@ -377,8 +385,23 @@ class Store:
         db.execute("DELETE FROM memory_runs WHERE session_id = ? AND through > ?", (id, to))
         db.execute("DELETE FROM beats WHERE session_id = ? AND turn > ?", (id, to))
         db.execute("DELETE FROM states WHERE session_id = ? AND turn > ?", (id, to))
+        db.execute("DELETE FROM questions WHERE session_id = ? AND turn > ?", (id, to if asked is None else asked))
         # 裏で動いている記憶の更新が、消えたターンの内容を書き込まないようにする
         db.execute("UPDATE sessions SET epoch = epoch + 1, memory_error = '' WHERE id = ?", (id,))
+
+    # 語り手への質問
+
+    def add_question(self, id: int, turn: int, epoch: int, question: str, answer: str) -> None:
+        with self._open(write=True) as db:
+            if self._guard(db, id, epoch) != turn:
+                raise Conflict
+            db.execute("INSERT INTO questions (session_id, turn, question, answer) VALUES (?,?,?,?)",
+                       (id, turn, question, answer))
+
+    def delete_question(self, id: int, question_id: int) -> None:
+        with self._open(write=True) as db:
+            if not db.execute("DELETE FROM questions WHERE id = ? AND session_id = ?", (question_id, id)).rowcount:
+                raise NotFound
 
     # 記憶
 

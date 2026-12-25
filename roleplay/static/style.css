@@ -100,6 +100,10 @@ button.name:hover:not(:disabled), button.name:focus-visible { color: var(--accen
 .mine { margin: 26px 0 22px 15%; padding: 10px 16px; background: var(--mine); border-radius: 8px; white-space: pre-wrap; overflow-wrap: anywhere; }
 .mine .said { color: var(--accent); }
 .mine .thought { color: var(--soft); font-style: italic; }
+.mine .lead { color: var(--soft); font-weight: 600; }
+.answer { margin: 8px 0 18px; padding: 10px 14px; border: 1px dashed var(--line); border-radius: 8px; background: var(--panel); white-space: pre-wrap; overflow-wrap: anywhere; }
+.answer b { color: var(--soft); font-size: 13px; }
+.answer .asked { margin-bottom: 6px; font-weight: 600; }
 .tools { display: flex; justify-content: flex-end; min-height: 30px; }
 .retry { margin: 8px 0 14px; padding: 12px; border: 1px solid var(--line); border-radius: 8px; }
 .retry .row { margin-top: 10px; }
@@ -114,9 +118,10 @@ button.name:hover:not(:disabled), button.name:focus-visible { color: var(--accen
 .part .plain { flex: none; }
 .compose textarea { min-height: 0; max-height: 9lh; }
 .compose .row { margin-top: 8px; }
+.compose .row > button:not(.main) { margin-left: auto; padding: 4px 10px; font-size: 13px; }
 .add { display: flex; flex-wrap: wrap; gap: 6px; }
 .add button { padding: 4px 10px; font-size: 13px; }
-.compose .main { flex: none; margin-left: auto; }
+.compose .main { flex: none; }
 .compose .soft { margin-top: 4px; }
 
 dialog { width: min(640px, calc(100vw - 32px)); max-height: 86vh; padding: 22px 24px; border: 1px solid var(--line); border-radius: 10px; background: var(--bg); color: var(--ink); }

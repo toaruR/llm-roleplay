@@ -45,6 +45,7 @@ class App:
         view = self.store.view(id)
         return {
             "id": id, "profile_id": view["profile_id"], "title": view["title"], "turns": view["turns"],
+            "questions": view["questions"],
             "story": {"title": view["story"]["title"]}, "names": people.names(view["story"]["characters"]),
             "player": view["profile"]["name"] or view["profile"]["label"],
             "images": self.store.session_images(id),
@@ -114,7 +115,7 @@ class App:
                 if n < 1:
                     raise Conflict
                 player, before = player or view["turns"][-1]["player"], view["turns"][-1]["reply"]
-                view = self.store.view(id, n - 1)
+                view = {**self.store.view(id, n - 1), "questions": view["questions"]}
             system = prompt.system_prompt(view)
             text = self.llm.stream(
                 system, prompt.turn_prompt(view, player, self.llm.room(system), before, order if again else ""), on_text)
@@ -122,6 +123,18 @@ class App:
         finally:
             self.release(id)
         self.keeper.request(id)
+
+
+    def ask(self, id: int, question: str, on_text) -> None:
+        """語り手への質問に答える。物語は進めず、会話にも記憶にも入れない。"""
+        self.claim(id)
+        try:
+            view = self.store.view(id)
+            system = prompt.system_prompt(view, ask=True)
+            text = self.llm.stream(system, prompt.turn_prompt(view, question, self.llm.room(system), ask=True), on_text)
+            self.store.add_question(id, view["last"], view["epoch"], question, text)
+        finally:
+            self.release(id)
 
 
 def _message(body: dict, key: str, limit: int = MAX_MESSAGE, empty: bool = False) -> str:
@@ -293,6 +306,14 @@ class Handler(BaseHTTPRequestHandler):
         again = body.get("again") is True
         player = _message(body, "player", empty=again)
         order = _message(body, "order", 1000, empty=True)
+        return self._stream(id, lambda on_text: self.app.reply(id, player, again, on_text, order))
+
+    def ask(self, id, *, body, **_):
+        question = _message(body, "question", 1000)
+        return self._stream(id, lambda on_text: self.app.ask(id, question, on_text))
+
+    def _stream(self, id: int, work):
+        """work が作る文章を、できた分から1行ずつの JSON で送る。"""
         self.app.store.view(id)
         self.send_response(200)
         self.send_header("Content-Type", "application/x-ndjson; charset=utf-8")
@@ -309,7 +330,7 @@ class Handler(BaseHTTPRequestHandler):
                 pass  # 画面を閉じても、返事は最後まで作って保存する
 
         try:
-            self.app.reply(id, player, again, lambda text: send({"text": text}), order)
+            work(lambda text: send({"text": text}))
             send({"done": True})
         except LLMError as error:
             send({"error": str(error)})
@@ -381,6 +402,9 @@ ROUTES = [
     ("PUT", "/api/sessions" + ID, lambda h, id, body, **_: h.app.store.rename(id, _message(body, "title", 100))),
     ("DELETE", "/api/sessions" + ID, lambda h, id, **_: h.app.store.delete_session(id)),
     ("POST", "/api/sessions" + ID + "/turns", Handler.turn),
+    ("POST", "/api/sessions" + ID + "/questions", Handler.ask),
+    ("DELETE", "/api/sessions" + ID + "/questions" + ID,
+     lambda h, id, question, **_: h.app.store.delete_question(id, question)),
     ("POST", "/api/sessions" + ID + "/rewind", Handler.rewind),
     ("GET", "/api/sessions" + ID + "/people" + ID, Handler.person),
     ("GET", "/api/sessions" + ID + "/memory", lambda h, id, **_: h.app.memory(id)),

@@ -274,15 +274,18 @@ class PromptTest(Base):
 class ThoughtTest(Base):
     def test_split(self):
         for text, expected in {
-            "手帳を取る。（寒気がした）「これ、誰の?」（怪しい）": ("手帳を取る。\n「これ、誰の?」", "寒気がした / 怪しい"),
-            "「まさか（笑）」と言う": ("「まさか（笑）」と言う", ""),
-            "(半角)歩く": ("歩く", "半角"),
-            "歩く（閉じ忘れ「台詞」": ("歩く", "閉じ忘れ「台詞」"),
-            "（外（中）外）歩く": ("歩く", "外（中）外"),
-            "やあ": ("やあ", ""), "（）": ("", ""),
+            "手帳を取る。（寒気がした）「これ、誰の?」（怪しい）": ("手帳を取る。\n「これ、誰の?」", "寒気がした / 怪しい", ""),
+            "「まさか（笑）」と言う": ("「まさか（笑）」と言う", "", ""),
+            "(半角)歩く": ("歩く", "半角", ""),
+            "歩く（閉じ忘れ「台詞」": ("歩く", "閉じ忘れ「台詞」", ""),
+            "（外（中）外）歩く": ("歩く", "外（中）外", ""),
+            "やあ": ("やあ", "", ""), "（）": ("", "", ""),
+            "歩く【展開：ミオが「待て」と言う（怒って）】（怖い）": ("歩く", "怖い", "ミオが「待て」と言う（怒って）"),
+            "【展開:半角】【展開：閉じ忘れ": ("", "", "半角\n閉じ忘れ"),
+            "「【展開：台詞】」【看板】": ("「【展開：台詞】」【看板】", "", ""),
         }.items():
             with self.subTest(text):
-                self.assertEqual(prompt.split_thoughts(text), expected)
+                self.assertEqual(prompt.split_player(text), expected)
 
     def test_thoughts_are_marked_now_and_dropped_later(self):
         self.play("歩く（ミオが怪しい）", "（黙っていよう）")
@@ -845,6 +848,68 @@ class ServerTest(Base):
         self.turn(player="次", order="無視する")
         self.assertNotIn("無視する", self.llm.prompts[-1][1])
         self.assertEqual(self.call("POST", f"/api/sessions/{self.id}/turns", {"player": "", "again": True, "order": 3})[0], 400)
+
+    def test_lead_is_ordered_now_and_dropped_later(self):
+        self.turn(player="歩く【展開：ミオが出て行く】")
+        text = self.llm.prompts[-1][1]
+        self.assertIn("の発言\n歩く\n", text)
+        self.assertIn("# 展開の指示(必ず起こす)\nミオが出て行く\n\n「展開の指示」は", text)
+        self.turn(player="", again=True, order="静かに")
+        self.assertIn("ミオが出て行く", self.llm.prompts[-1][1])
+        self.turn(player="次")
+        self.assertNotIn("ミオが出て行く", self.llm.prompts[-1][1])
+        self.assertNotIn("展開の指示", self.llm.prompts[-1][1])
+
+    def ask(self, question):
+        status, text = self.call("POST", f"/api/sessions/{self.id}/questions", {"question": question})
+        self.assertEqual(status, 200, text)
+        return [json.loads(line) for line in text.splitlines()]
+
+    def questions(self):
+        return [(q["turn"], q["question"], q["answer"]) for q in self.store.view(self.id)["questions"]]
+
+    def test_question_does_not_advance_the_story(self):
+        self.play("1", "2")
+        self.assertEqual(self.ask("なぜ吹雪?")[-1], {"done": True})
+        system, text = self.llm.prompts[-1]
+        self.assertIn("今は物語を止めて", system)
+        self.assertNotIn("地の文は", system)
+        self.assertIn("# 今回の質問\nなぜ吹雪?", text)
+        self.assertNotIn("場面を書いてください", text)
+        for secret in ("合鍵", "停電する", "短く話す", "笑わない"):  # 指示では守られないので、渡さない
+            self.assertNotIn(secret, system + text)
+        self.assertIn("魔法は無い", system)
+        self.assertEqual(len(self.replies()), 2)
+        self.assertEqual(self.questions(), [(2, "なぜ吹雪?", "返事1")])
+        self.assertEqual(json.loads(self.call("GET", f"/api/sessions/{self.id}")[1])["questions"][0]["answer"], "返事1")
+        # 作り直しでも残り、返事に渡る。そのターンより前へ戻ると消える
+        self.turn(again=True)
+        self.assertIn("- 問い: なぜ吹雪?\n  答え: 返事1", self.llm.prompts[-1][1])
+        self.assertEqual(len(self.questions()), 1)
+        self.store.rewind(self.id, 1)
+        self.assertEqual(self.questions(), [])
+
+    def test_question_failure_limits_and_delete(self):
+        self.llm.error = LLMError("混雑")
+        self.assertEqual(self.ask("何?"), [{"error": "混雑"}])
+        self.assertEqual(self.questions(), [])
+        path = f"/api/sessions/{self.id}/questions"
+        for bad in ("", " ", "あ" * 1001, 3):
+            self.assertEqual(self.call("POST", path, {"question": bad})[0], 400)
+        self.llm.error = None
+        self.ask("何?")
+        number = self.store.view(self.id)["questions"][0]["id"]
+        other = self.store.start(self.profile, self.story)
+        self.assertEqual(self.call("DELETE", f"/api/sessions/{other}/questions/{number}")[0], 404)
+        self.assertEqual(self.call("DELETE", f"{path}/{number}")[0], 200)
+        self.assertEqual(self.questions(), [])
+
+    def test_old_answers_are_dropped_first(self):
+        view = self.store.view(self.id)
+        view["questions"] = [{"question": f"問{i}", "answer": "あ" * 1400} for i in range(3)]
+        text = prompt.turn_prompt(view, "x")
+        self.assertNotIn("問0", text)
+        self.assertLess(text.index("問1"), text.index("問2"))
 
     def test_again_replaces_only_on_success(self):
         self.play("1", "2")
