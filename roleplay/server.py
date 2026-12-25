@@ -9,7 +9,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
-from . import memory, people, prompt, stories
+from . import images, memory, people, prompt, stories
 from .llm import Claude, LLMError, Switch
 from .store import Conflict, NotFound, Store
 from .stories import Invalid
@@ -19,11 +19,14 @@ FILES = {"/": ("index.html", "text/html"), "/app.js": ("app.js", "text/javascrip
          "/style.css": ("style.css", "text/css")}
 MAX_BODY = 1_000_000
 MAX_MESSAGE = 4000
+UPLOAD = re.compile(r"/api/stories/\d+/images/upload")
 
 
 class App:
     def __init__(self, store: Store, llm):
         self.store, self.llm = store, llm
+        self.painters = images.Painters(store, store.path.parent.resolve() / "painters.json")
+        self._painting: set[tuple] = set()
         self.keeper = memory.Keeper(store, llm)
         self._writing: set[int] = set()
         self._lock = threading.Lock()
@@ -44,6 +47,7 @@ class App:
             "id": id, "profile_id": view["profile_id"], "title": view["title"], "turns": view["turns"],
             "story": {"title": view["story"]["title"]}, "names": people.names(view["story"]["characters"]),
             "player": view["profile"]["name"] or view["profile"]["label"],
+            "images": self.store.session_images(id),
         }
 
     def memory(self, id: int) -> dict:
@@ -63,9 +67,38 @@ class App:
             raise NotFound
         return {
             **people.known(index, characters, view["turns"][:at + 1], self.store.facts_by(id, at)),
+            "image": self.store.session_images(id)["people"][index],
             "at": at, "pending": max(0, at - max(view["remembered"], 0)),
             "busy": self.keeper.busy(id), "error": view["memory_error"],
         }
+
+    def pictures(self, story_id: int) -> list[dict]:
+        return [{k: v for k, v in i.items() if k != "file"} for i in self.store.images(story_id)]
+
+    def stories(self) -> list[dict]:
+        return [{**s, "images": self.pictures(s["id"])} for s in self.store.stories()]
+
+    def paint(self, story_id: int, story: dict, subject: str, order: str, edit: bool) -> dict:
+        """絵を作って加える。外見が空なら AI に考えさせ、その文章も返す。edit なら、今の絵をもとに直す。"""
+        person = next((p for p in story["characters"] if p["key"] == subject), None)
+        if subject and not person:
+            raise NotFound
+        with self._lock:
+            if (story_id, subject) in self._painting:
+                raise Conflict
+            self._painting.add((story_id, subject))
+        try:
+            painter = self.painters.current()
+            now = next((i for i in self.store.images(story_id) if i["subject"] == subject and i["chosen"]), None)
+            base = self.store.picture(now["id"]) if now and edit and order and painter.edits else None
+            if person and not person["look"]:
+                person["look"] = images.draft_look(self.llm, story, person)
+            data = painter.paint(images.describe(story, person, order, bool(base)), base)
+            self.store.add_image(story_id, subject, data, images.image_kind(data)[0], order)
+        finally:
+            with self._lock:
+                self._painting.discard((story_id, subject))
+        return {"images": self.pictures(story_id), "look": person["look"] if person else ""}
 
     def reply(self, id: int, player: str, again: bool, on_text) -> None:
         """返事を作って保存する。保存できるまで、前の返事は消さない。"""
@@ -103,11 +136,11 @@ class Handler(BaseHTTPRequestHandler):
 
     # 応答
 
-    def _send(self, status: int, body: bytes, kind: str) -> None:
+    def _send(self, status: int, body: bytes, kind: str, cache: str = "no-store") -> None:
         self.send_response(status)
-        self.send_header("Content-Type", f"{kind}; charset=utf-8")
+        self.send_header("Content-Type", kind if kind.startswith("image/") else f"{kind}; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
+        self.send_header("Cache-Control", cache)
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Content-Security-Policy", "default-src 'self'; img-src 'self' data:; frame-ancestors 'none'")
         self.end_headers()
@@ -143,6 +176,10 @@ class Handler(BaseHTTPRequestHandler):
             if method == "GET" and url.path in FILES:
                 name, kind = FILES[url.path]
                 return self._send(200, (STATIC / name).read_bytes(), kind)
+            picture = re.fullmatch(r"/images/(\d+)", url.path)
+            if method == "GET" and picture:
+                data = self.app.store.picture(int(picture[1])).read_bytes()
+                return self._send(200, data, images.image_kind(data)[1], "private, max-age=31536000, immutable")
             for verb, pattern, action in ROUTES:
                 match = re.fullmatch(pattern, url.path)
                 if verb == method and match:
@@ -166,10 +203,13 @@ class Handler(BaseHTTPRequestHandler):
             length = int(self.headers.get("Content-Length") or 0)
         except ValueError:
             length = -1
-        if not 0 <= length <= MAX_BODY:
+        upload = UPLOAD.fullmatch(urlsplit(self.path).path) and self.headers.get_content_type().startswith("image/")
+        if not 0 <= length <= (images.MAX_BYTES if upload else MAX_BODY):
             self.close_connection = True
             raise Invalid("送信された内容が大きすぎます。")
         raw = self.rfile.read(length)
+        if upload:
+            return {"image": raw}
         if self.headers.get_content_type() != "application/json":
             raise Invalid("JSON で送信してください。")
         try:
@@ -179,6 +219,28 @@ class Handler(BaseHTTPRequestHandler):
         if not isinstance(body, dict):
             raise Invalid("JSON の形が正しくありません。")
         return body
+
+    # 絵
+
+    def paint(self, id, *, body, **_):
+        story, subject = stories.clean_story(body.get("story")), body.get("subject")
+        if not isinstance(subject, str):
+            raise Invalid("絵を付ける相手が正しくありません。")
+        return self.app.paint(id, story, subject, _message(body, "order", 1000, empty=True), body.get("edit") is True)
+
+    def upload(self, id, *, body, query, **_):
+        subject, data = query.get("subject", [""])[0], body.get("image")
+        kind = images.image_kind(data) if data else None
+        if not kind:
+            raise Invalid("PNG、JPEG、WebP の画像を選んでください。")
+        if not re.fullmatch(r"([0-9a-f]{8})?", subject):
+            raise Invalid("絵を付ける相手が正しくありません。")
+        self.app.store.add_image(id, subject, data, kind[0], "手持ちの画像")
+        return {"images": self.app.pictures(id)}
+
+    def choose_painter(self, *, body, **_):
+        if not self.app.painters.choose(body.get("kind")):
+            raise Invalid("絵を作る方法が見つかりません。画面を開き直してください。")
 
     # LLM の選択
 
@@ -273,7 +335,13 @@ ROUTES = [
     ("GET", "/api/llm", lambda h, **_: h.app.llm.state()),
     ("PUT", "/api/llm", Handler.choose_llm),
     ("PUT", "/api/llm/server", Handler.connect_llm),
-    ("GET", "/api/stories", lambda h, **_: h.app.store.stories()),
+    ("GET", "/api/painter", lambda h, **_: h.app.painters.state()),
+    ("PUT", "/api/painter", Handler.choose_painter),
+    ("POST", "/api/stories" + ID + "/images", Handler.paint),
+    ("POST", "/api/stories" + ID + "/images/upload", Handler.upload),
+    ("PUT", "/api/images" + ID, lambda h, id, **_: h.app.store.choose_image(id)),
+    ("DELETE", "/api/images" + ID, lambda h, id, **_: h.app.store.delete_image(id)),
+    ("GET", "/api/stories", lambda h, **_: h.app.stories()),
     ("POST", "/api/stories", lambda h, body, **_: {"id": h.app.store.save_story(stories.clean_story(body))}),
     ("POST", "/api/stories/draft", Handler.draft),
     ("POST", "/api/stories/revise", Handler.revise),

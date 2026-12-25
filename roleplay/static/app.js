@@ -105,6 +105,81 @@ function connectDialog(state) {
   box.showModal();
 }
 
+// 絵
+
+const picture = (id, kind, alt = '') => id ? h(`img.${kind}`, { src: `/images/${id}`, alt }) : null;
+
+/** 絵を作る方法の選択。何がどこへ送られるかも出す。 */
+async function painterChoice() {
+  const { kind, options, file, error } = await api('GET', '/painter');
+  if (!options.some(o => o.id === kind)) options.unshift({ id: kind, label: `${kind}(見つかりません)`, note: '設定ファイルを直すか、選び直してください。' });
+  const note = h('p.soft');
+  const tell = id => { note.textContent = options.find(o => o.id === id).note; };
+  const select = choose('painter', kind, options.map(o => [o.id, o.label]), { onchange: action(async () => {
+    await api('PUT', '/painter', { kind: select.value });
+    tell(select.value);
+  }) });
+  tell(kind);
+  return h('div', {}, h('label', {}, '絵を作る方法', select), note,
+    file && h('p.soft', {}, `方法の追加や変更は ${file} で行います。`),
+    error && h('p.bad', {}, `設定ファイルに誤りがあります。${error}`));
+}
+
+/** 1枚分の絵の欄。subject は人物の目印で、表紙なら空。read は今の設定、drafted は AI が考えた外見の受け取り。 */
+function pictureBox(storyId, subject, images, read, drafted) {
+  const label = subject ? '人物の絵' : '表紙';
+  const view = h('div.shots');
+  const status = h('p.waiting', { hidden: true }, '絵を作っています。1〜2分かかることがあります…');
+  const input = h('input', { name: 'order', maxLength: 1000, ariaLabel: `${label}への注文`, placeholder: '注文(空欄でもよい)。例: もっと年上に' });
+  const make = button('', async () => {
+    const order = input.value.trim();
+    status.hidden = false;
+    try {
+      const answer = await api('POST', `/stories/${storyId}/images`, { story: read(), subject, order, edit: true });
+      if (answer.look) drafted?.(answer.look);
+      draw(answer.images);
+      input.value = '';
+    } finally { status.hidden = true; }
+  });
+  input.addEventListener('keydown', e => {
+    if (e.key !== 'Enter' || e.isComposing) return;
+    e.preventDefault();
+    make.click();
+  });
+  const file = h('input', { type: 'file', accept: 'image/png,image/jpeg,image/webp', hidden: true, onchange: async () => {
+    const chosen = file.files[0];
+    file.value = '';
+    if (!chosen) return;
+    try {
+      if (chosen.size > 15_000_000) throw new Error('画像は 15 MB までです。');
+      const response = await fetch(`/api/stories/${storyId}/images/upload?subject=${subject}`, { method: 'POST', headers: { 'Content-Type': chosen.type }, body: chosen });
+      const answer = await response.json();
+      if (!response.ok) throw new Error(answer.error);
+      draw(answer.images);
+    } catch (error) { say(error.message); }
+  } });
+  const reload = async () => draw((await api('GET', '/stories')).find(s => s.id === storyId).images);
+  function draw(all) {
+    const mine = all.filter(i => i.subject === subject);
+    const now = mine.find(i => i.chosen);
+    make.textContent = now ? '作り直す' : '絵を作る';
+    view.replaceChildren(...[
+      now && picture(now.id, subject ? 'portrait' : 'cover', label),
+      mine.length > 1 && h('div.others', {}, mine.map(i => h('button.shot', {
+        type: 'button', ariaPressed: String(!!i.chosen), title: i.note || '注文なし', ariaLabel: `${label}の候補${i.chosen ? '(使用中)' : ''}`,
+        onclick: action(async () => { await api('PUT', `/images/${i.id}`); await reload(); }),
+      }, picture(i.id, 'thumb')))),
+      now && button('この絵を消す', async () => {
+        if (!confirm('この絵を消しますか?元に戻せません。')) return;
+        await api('DELETE', `/images/${now.id}`);
+        await reload();
+      }, '.plain.danger'),
+    ].filter(Boolean));
+  }
+  draw(images);
+  return h('div.pictures', {}, view, h('div.order', {}, h('div.row', {}, input, make, button('手持ちの画像', () => file.click())), status), file);
+}
+
 // 物語
 
 const MODES = [['guide', 'ゆるく導く'], ['must', '要所は必ず起こす'], ['seed', 'きっかけだけ']];
@@ -129,21 +204,22 @@ async function storiesPage() {
     }) }, h('label', { style: 'margin-top:0' }, 'どんな物語にしますか', request),
       h('div.row', { style: 'margin-top:10px' }, h('button.main', {}, 'AI に下書きさせる'), status)),
     stories.length ? stories.map(s => h('article.panel', {},
+      picture(s.images.find(i => i.chosen && !i.subject)?.id, 'cover'),
       h('h3', {}, s.title), h('p.clip', {}, s.world || s.opening),
       h('div.row', {},
         h('span.soft', {}, `${s.characters.map(c => c.name).join('、') || '登場人物なし'} / セッション ${s.sessions} 件`),
         h('a.button.push', { href: `#/stories/${s.id}` }, '編集'),
         button('複製', async () => { await api('POST', '/stories', { ...s, title: s.title + '(複製)' }); await render(); }),
         button('削除', async () => {
-          if (!confirm(`「${s.title}」を削除しますか?元に戻せません。\n\n始めているセッション ${s.sessions} 件は残り、続きを遊べます。`)) return;
+          if (!confirm(`「${s.title}」を削除しますか?元に戻せません。\n\n始めているセッション ${s.sessions} 件は残り、続きを遊べます。${s.images.length ? `付けた絵 ${s.images.length} 枚は消え、セッションでも出なくなります。` : ''}`)) return;
           await api('DELETE', `/stories/${s.id}`); await render();
         }, '.danger'))))
       : h('p.empty', {}, 'まだ物語がありません。上に要望を書くと、AI が設定の下書きを作ります。'),
   ];
 }
 
-const STORY_FIELDS = ['title', 'world', 'opening', 'player_role', 'mode'];
-const PERSON_FIELDS = ['name', 'alias', 'personality', 'voice', 'sample', 'goal', 'relations'];
+const STORY_FIELDS = ['title', 'world', 'opening', 'player_role', 'mode', 'art_style'];
+const PERSON_FIELDS = ['name', 'alias', 'look', 'personality', 'voice', 'sample', 'goal', 'relations'];
 
 async function storyPage(id) {
   let story = { characters: [], rules: [], plot: [], mode: 'guide' };
@@ -153,6 +229,17 @@ async function storyPage(id) {
     if (!story) throw new Error('この物語は見つかりません。');
   }
   const sessions = story.sessions ?? 0;
+  const painter = id === 'new' ? null : await painterChoice();
+  // 注文で設定を並べ直しても、絵の欄は作り直さない。作っている途中の絵や、付けたばかりの絵が消えないようにする
+  const boxes = new Map();
+  const pictures = (subject, drafted) => {
+    if (id === 'new') return h('p.soft', {}, '物語を保存すると、絵を付けられます。');
+    const slot = boxes.get(subject) ?? { drafted: null };
+    slot.drafted = drafted;
+    slot.box ??= pictureBox(story.id, subject, story.images, () => read(), look => slot.drafted?.(look));
+    boxes.set(subject, slot);
+    return slot.box;
+  };
   const history = []; // AI が直す前の内容。「元に戻す」で使う
   const holder = h('div');
   const result = h('div.panel.result', { role: 'status', hidden: true });
@@ -209,18 +296,25 @@ async function storyPage(id) {
     const targets = () => ['物語全体', '世界観', '展開', ...[...people.querySelectorAll('[name=name]')].map(i => i.value.trim()).filter(Boolean)];
 
     function addPerson(p = {}, old = null) {
+      const key = p.key ?? [...crypto.getRandomValues(new Uint8Array(4))].map(b => b.toString(16).padStart(2, '0')).join('');
       const item = (label, name, props) => mark(field(label, name, name === 'secrets' ? (p.secrets ?? []).join('\n') : p[name], props), !same(p[name], old?.[name]));
       const box = h('section.panel.person', {},
         h('div.row', {}, h('h3', {}, '登場人物'), h('button.plain.danger.push', { type: 'button', onclick: () => { box.remove(); refreshTargets(); } }, '外す')),
         order('この人物に注文を付ける', '例: 老獪な感じに', () => [...people.children].indexOf(box) + 1),
         item('名前', 'name', { required: true, oninput: () => refreshTargets() }),
         item('名前が分かるまでの呼び方', 'alias', { placeholder: '例: 小屋番の男', note: '空欄なら最初から名前で書く。使うときは、始まりの場面にも名前を書かない' }),
+        item('外見', 'look', { rows: 2, note: '絵と語りに使う。空欄で絵を作ると、AI が考えて書き込む' }),
+        pictures(key, look => {
+          const input = box.querySelector('[name=look]');
+          if (!input.value.trim()) { input.value = look; say('AI が考えた外見を書き込みました。まだ保存していません。'); }
+        }),
         item('性格・背景', 'personality', { rows: 2 }),
         item('口調', 'voice', { rows: 2 }),
         item('台詞の例', 'sample', { rows: 2 }),
         item('目的', 'goal', { rows: 2 }),
         item('他の人物やプレーヤーとの関係', 'relations', { rows: 2 }),
         item('この人物だけが知っていること', 'secrets', { rows: 2, note: '1行に1件' }));
+      box.dataset.key = key;
       people.append(box);
     }
     function addRule(r = {}) {
@@ -259,6 +353,8 @@ const missing = (from, to) => from.rules.filter(r => !to.rules.some(x => same(x,
       item('世界観', 'world', { rows: 4, note: '時代、場所、状況' }),
       item('始まりの場面', 'opening', { rows: 4, required: true, note: '最初に表示する文章' }),
       item('プレーヤーの役', 'player_role', { note: '物語の中での立場。空欄でもよい' }),
+      item('画風', 'art_style', { placeholder: '例: 淡い水彩', note: '表紙と人物の絵で共通に使う' }),
+      h('span.soft', {}, '表紙'), pictures(''), painter,
       item('展開', 'plot', { rows: 4, note: '起こしたい出来事を順に、1行に1件' }),
       mark(h('label', {}, '展開の強さ', choose('mode', story.mode, MODES)), !same(story.mode, before?.mode)),
       h('h2', {}, '登場人物'), people, h('button', { type: 'button', onclick: () => addPerson() }, '登場人物を加える'),
@@ -269,7 +365,7 @@ const missing = (from, to) => from.rules.filter(r => !to.rules.some(x => same(x,
       ...values(form, STORY_FIELDS),
       plot: lines(form.querySelector('[name=plot]').value),
       characters: [...people.children].map(box => ({
-        ...values(box, PERSON_FIELDS), secrets: lines(box.querySelector('[name=secrets]').value),
+        ...values(box, PERSON_FIELDS), key: box.dataset.key, secrets: lines(box.querySelector('[name=secrets]').value),
       })),
       rules: [...rules.children].map(row => values(row, ['target', 'kind', 'text'])),
     });
@@ -349,7 +445,7 @@ async function playPage() {
 // 会話
 
 /** 返事を段落に分ける。names はサーバーが返す名前の一覧で、長い順。open があれば、名前を押せるようにする。 */
-function prose(text, names, open) {
+function prose(text, names, open, images = []) {
   const link = (name, person, props) => h('button.name', { type: 'button', title: `${name}について分かっていること`, onclick: action(() => open(person)), ...props }, name);
   const found = names.filter(n => n.pattern);
   const pattern = open && found.length > 0 && new RegExp(found.map(n => n.pattern).join('|'), 'g');
@@ -365,7 +461,7 @@ function prose(text, names, open) {
   };
   return h('div.prose', {}, lines(text).map(line => {
     const name = names.find(n => line.startsWith(n.text) && /^\s*[「『]/.test(line.slice(n.text.length)));
-    return name ? h('p.line', {}, h('b', {}, open ? link(name.text, name.person) : name.text), linked(line.slice(name.text.length).trim())) : h('p', {}, linked(line));
+    return name ? h('p.line', {}, picture(images[name.person], 'face'), h('b', {}, open ? link(name.text, name.person) : name.text), linked(line.slice(name.text.length).trim())) : h('p', {}, linked(line));
   }));
 }
 
@@ -473,7 +569,7 @@ async function sessionPage(id, token) {
   function draw() {
     const last = session.turns.at(-1).n;
     log.replaceChildren(...session.turns.map(t => h('section.turn', {},
-      t.player && mine(t.player), prose(t.reply, session.names, person => openPerson(id, person, t.n)),
+      t.player && mine(t.player), prose(t.reply, session.names, person => openPerson(id, person, t.n), session.images.people),
       h('div.tools', {},
         t.n === last && t.n > 0 && h('button.plain', { type: 'button', disabled: writing, onclick: () => write(t.player, true) }, '返事を作り直す'),
         t.n < last && h('button.plain', { type: 'button', disabled: writing, onclick: action(() => rewind(t.n)) }, 'ここまで戻る')))));
@@ -528,7 +624,7 @@ async function sessionPage(id, token) {
         }
         if (text) {
           const follow = atBottom();
-          const next = prose(text, session.names);
+          const next = prose(text, session.names, null, session.images.people);
           body.replaceWith(next);
           body = next;
           if (follow) toBottom();
@@ -544,7 +640,10 @@ async function sessionPage(id, token) {
     try { session = await api('GET', `/sessions/${id}`); } catch (error) { say(error.message); }
     // 接続だけが切れて、返事は保存されていた場合
     if (failure && !again && session.turns.at(-1).player === player && input.text() === player) setInput('');
-    if (token === page) draw();
+    if (token !== page) return;
+    draw();
+    // 人物の情報を見ているときや、欄を書いている途中なら動かさない
+    if (!document.querySelector('dialog[open]') && !document.activeElement?.matches('input, textarea, select')) input.focus();
   }
 
   const form = h('form', { onsubmit: event => {
@@ -559,6 +658,7 @@ async function sessionPage(id, token) {
   return [
     h('div.head', {}, h('div', {}, h('h1', {}, session.story.title), h('p.soft', {}, `${session.title} / ${session.player}`)),
       h('button', { type: 'button', onclick: action(() => openMemory(id)) }, '記憶')),
+    picture(session.images.cover, 'cover'),
     log,
     h('div.compose', {}, form, h('p.soft', {}, 'Ctrl+Enter で送信。', llmNote)),
   ];
@@ -572,6 +672,7 @@ async function openPerson(id, index, at) {
   function draw(p) {
     box.replaceChildren(
       h('div.row', {}, h('h2', { style: 'margin:0' }, p.name), h('button.push', { type: 'button', onclick: () => box.close() }, '閉じる')),
+      picture(p.image, 'portrait', p.name) ?? '',
       h('p.soft', {}, `${at ? `ターン ${at}` : '始まりの場面'}の時点で、プレーヤーに分かっていること`),
       h('h2', {}, '分かっていること'),
       p.facts.length ? h('ul.known', {}, p.facts.map(f => h('li', {}, f.text, ' ', when(f.n)))) : h('p.soft', {}, 'まだありません。'),

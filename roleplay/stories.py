@@ -1,6 +1,8 @@
 """物語とプロファイルの形、AI による下書きと、注文に合わせた手直し。"""
 
 import json
+import re
+import secrets
 
 from .llm import LLMError
 
@@ -9,14 +11,18 @@ KINDS = ["世界のルール", "プレーヤーの行動制限", "描写の範�
 TARGETS = ["物語全体", "世界観", "展開"]
 PLAYER = "プレーヤー"
 
-STORY_TEXT = ["title", "world", "opening", "player_role"]
-CHARACTER_TEXT = ["name", "alias", "personality", "voice", "sample", "goal", "relations"]
+STORY_TEXT = ["title", "world", "opening", "player_role", "art_style"]
+CHARACTER_TEXT = ["name", "alias", "look", "personality", "voice", "sample", "goal", "relations"]
 PROFILE_TEXT = ["label", "name", "persona"]
 LIMIT = 8000
 
 
 class Invalid(Exception):
     pass
+
+
+def new_key() -> str:
+    return secrets.token_hex(4)
 
 
 def _text(source: dict, key: str) -> str:
@@ -57,6 +63,10 @@ def clean_story(raw: dict) -> dict:
         person["secrets"] = _lines(item, "secrets")
         if not person["name"]:
             raise Invalid("登場人物の名前を入力してください。")
+        # 名前を変えても絵が外れないようにするための目印
+        key = item.get("key")
+        used = {p["key"] for p in story["characters"]}
+        person["key"] = key if isinstance(key, str) and re.fullmatch(r"[0-9a-f]{8}", key) and key not in used else new_key()
         story["characters"].append(person)
     names = [p["name"] for p in story["characters"]]
     if len(set(names)) != len(names) or PLAYER in names:
@@ -114,11 +124,14 @@ DRAFT_SYSTEM = f"""あなたはロールプレイ用の物語を設計する作�
   - 場面の中で{PLAYER}に新しい台詞、行動、気持ちを与えない。動きたくなるところで止める
   - alias のある人物は、名前を書かずに alias で書く
 - player_role: 物語の中でのプレーヤーの立場。名前や性格は決めない
+- art_style: 表紙と人物の絵をそろえるための画風を 30 字以内で。例: 淡い水彩、陰影の濃い油絵
 - plot: 起こしたい出来事を順番に 3〜6 件。プレーヤーの選択の結果までは決めない
 - mode: guide(ゆるく導く)、must(要所は必ず起こす)、seed(きっかけだけ)。要望になければ guide
 - characters: 要望に人数がなければ 2〜3 人。口調は互いにはっきり違うものにする
   - alias: 名前が分かるまでの呼び方。{PLAYER}が最初は名前を知らない人物なら、見た目や立場から「小屋番の男」のように
     短く、人物ごとに違うものを書く。名前や秘密を含めない。最初から知り合いなら空にする
+  - look: 外見。見た目の年齢、性別、体格、髪、服装、雰囲気を 60〜120 字で。初めて会った人が見て分かることだけを書き、
+    名前や、正体が分かってしまう特徴は書かない
   - voice: 一人称、語尾、話す長さなど
   - sample: 台詞の例を 2 つ
   - relations: 他の人物やプレーヤーとの関係
@@ -176,7 +189,8 @@ def revise(llm, raw: dict, request: str, number: int | None = None) -> dict:
     people = story["characters"]
     if number is not None and not 1 <= number <= len(people):
         raise Invalid("直す登場人物が見つかりません。")
-    shown = {**story, "characters": [{"number": i, **p} for i, p in enumerate(people, 1)]}
+    shown = {**story, "characters": [{"number": i, **{k: v for k, v in p.items() if k != "key"}}
+                                     for i, p in enumerate(people, 1)]}
     parts = [f"# 今の設定\n{json.dumps(shown, ensure_ascii=False, indent=1)}"]
     if number is not None:
         parts.append(f"# 直す人物\n{number}: {people[number - 1]['name']}")

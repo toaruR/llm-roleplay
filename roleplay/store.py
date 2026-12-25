@@ -6,10 +6,13 @@ view(at=n) は n ターン目が終わった時点の状態を返し、rewind(n)
 """
 
 import json
+import secrets
 import sqlite3
 import time
 from contextlib import contextmanager
 from pathlib import Path
+
+from .stories import new_key
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS stories (
@@ -43,6 +46,11 @@ CREATE TABLE IF NOT EXISTS memory_runs (
 CREATE TABLE IF NOT EXISTS beats (
   session_id INTEGER NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
   beat INTEGER NOT NULL, turn INTEGER NOT NULL, PRIMARY KEY (session_id, beat));
+CREATE TABLE IF NOT EXISTS images (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  story_id INTEGER NOT NULL REFERENCES stories(id) ON DELETE CASCADE,
+  subject TEXT NOT NULL, file TEXT NOT NULL, note TEXT NOT NULL, chosen INTEGER NOT NULL);
+CREATE INDEX IF NOT EXISTS images_story ON images(story_id);
 CREATE TABLE IF NOT EXISTS settings (id INTEGER PRIMARY KEY CHECK (id = 1), data TEXT NOT NULL);
 """
 
@@ -63,6 +71,7 @@ class Store:
     def __init__(self, path: Path):
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.pictures = self.path.parent / "images"
         with self._open() as db:
             db.execute("PRAGMA journal_mode = WAL")
         with self._open() as db:
@@ -72,6 +81,12 @@ class Store:
             for name, kind in (("source", "INTEGER"), ("terms", "TEXT NOT NULL DEFAULT '[]'")):
                 if name not in columns:
                     db.execute(f"ALTER TABLE facts ADD COLUMN {name} {kind}")  # 前の版で作ったデータ
+            for row in db.execute("SELECT id, data FROM stories").fetchall():
+                data = json.loads(row["data"])
+                if any("key" not in p for p in data["characters"]):
+                    for person in data["characters"]:
+                        person.setdefault("key", new_key())
+                    db.execute("UPDATE stories SET data = ? WHERE id = ?", (_dump(data), row["id"]))
 
     @contextmanager
     def _open(self, write: bool = False):
@@ -90,6 +105,80 @@ class Store:
             raise
         finally:
             db.close()
+
+    # 絵
+
+    def images(self, story_id: int) -> list[dict]:
+        """物語の絵。subject は人物の key で、表紙なら空。chosen は、画面に出す1枚。"""
+        with self._open() as db:
+            return [dict(r) for r in db.execute(
+                "SELECT id, subject, file, note, chosen FROM images WHERE story_id = ? ORDER BY id", (story_id,))]
+
+    def picture(self, id: int) -> Path:
+        with self._open() as db:
+            row = db.execute("SELECT file FROM images WHERE id = ?", (id,)).fetchone()
+        if not row or not (self.pictures / row["file"]).is_file():
+            raise NotFound
+        return self.pictures / row["file"]
+
+    def add_image(self, story_id: int, subject: str, data: bytes, kind: str, note: str) -> int:
+        """絵を加えて、画面に出す1枚にする。前の絵は残す。"""
+        self.pictures.mkdir(exist_ok=True)
+        file = f"{secrets.token_hex(16)}.{kind}"
+        (self.pictures / file).write_bytes(data)
+        try:
+            with self._open(write=True) as db:
+                if not db.execute("SELECT 1 FROM stories WHERE id = ?", (story_id,)).fetchone():
+                    raise NotFound
+                db.execute("UPDATE images SET chosen = 0 WHERE story_id = ? AND subject = ?", (story_id, subject))
+                return db.execute("INSERT INTO images (story_id, subject, file, note, chosen) VALUES (?,?,?,?,1)",
+                                  (story_id, subject, file, note)).lastrowid
+        except BaseException:
+            self._remove([file])
+            raise
+
+    def choose_image(self, id: int) -> None:
+        with self._open(write=True) as db:
+            row = db.execute("SELECT story_id, subject FROM images WHERE id = ?", (id,)).fetchone()
+            if not row:
+                raise NotFound
+            db.execute("UPDATE images SET chosen = (id = ?) WHERE story_id = ? AND subject = ?",
+                       (id, row["story_id"], row["subject"]))
+
+    def delete_image(self, id: int) -> None:
+        """出している絵を消したら、残りの中で一番新しいものを出す。"""
+        with self._open(write=True) as db:
+            row = db.execute("SELECT * FROM images WHERE id = ?", (id,)).fetchone()
+            if not row:
+                raise NotFound
+            db.execute("DELETE FROM images WHERE id = ?", (id,))
+            if row["chosen"]:
+                db.execute("UPDATE images SET chosen = 1 WHERE id = (SELECT max(id) FROM images "
+                           "WHERE story_id = ? AND subject = ?)", (row["story_id"], row["subject"]))
+        self._remove([row["file"]])
+
+    def session_images(self, id: int) -> dict:
+        """セッションで出す絵の id。物語の側で後から付けた絵も出す。"""
+        with self._open() as db:
+            row = db.execute("SELECT s.story AS mine, s.story_id, t.data AS now FROM sessions s "
+                             "LEFT JOIN stories t ON t.id = s.story_id WHERE s.id = ?", (id,)).fetchone()
+        if not row:
+            raise NotFound
+        mine = json.loads(row["mine"])["characters"]
+        if row["now"] is None:
+            return {"cover": None, "people": [None] * len(mine)}
+        chosen = {i["subject"]: i["id"] for i in self.images(row["story_id"]) if i["chosen"]}
+        # 目印ができる前に始めたセッションでは、名前で探す
+        by_name = {p["name"]: p["key"] for p in json.loads(row["now"])["characters"]}
+        return {"cover": chosen.get(""),
+                "people": [chosen.get(p.get("key") or by_name.get(p["name"])) for p in mine]}
+
+    def _remove(self, files: list[str]) -> None:
+        for file in files:
+            try:
+                (self.pictures / file).unlink(missing_ok=True)
+            except OSError:
+                pass  # 表示中などで消せなくても、もう使われない
 
     # LLM の選択と接続先
 
@@ -139,7 +228,9 @@ class Store:
         return self._save("profiles", data, id)
 
     def delete_story(self, id):
+        files = [i["file"] for i in self.images(id)]
         self._delete("stories", id)
+        self._remove(files)
 
     def delete_profile(self, id):
         self._delete("profiles", id)

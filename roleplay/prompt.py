@@ -67,9 +67,9 @@ def system_prompt(view: dict) -> str:
     people = []
     for person in story["characters"]:
         lines = [f"## {person['name']}"]
-        for key, label in (("personality", "性格・背景"), ("voice", "口調"), ("sample", "台詞の例"),
+        for key, label in (("look", "外見"), ("personality", "性格・背景"), ("voice", "口調"), ("sample", "台詞の例"),
                            ("goal", "目的"), ("relations", "関係")):
-            if person[key]:
+            if person.get(key):  # 前の版で始めたセッションには、ない項目がある
                 lines.append(f"- {label}: {person[key]}")
         people.append("\n".join(lines))
     player = [f"- {label}: {text}" for label, text in (

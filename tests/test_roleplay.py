@@ -1,13 +1,15 @@
 import http.client
 import json
 import re
+import sys
 import tempfile
 import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest import mock
 
-from roleplay import memory, people, prompt, stories
+from roleplay import images, memory, people, prompt, stories
 from roleplay.llm import Claude, LLMError, LMStudio, Switch
 from roleplay.server import App, make_server
 from roleplay.store import Conflict, NotFound, Store
@@ -397,7 +399,7 @@ class ReviseTest(unittest.TestCase):
 
     def revise(self, answer, **options):
         self.llm.answers = [{"note": "直した", **answer}]
-        return stories.revise(self.llm, STORY, "注文", **options)["story"]
+        return stories.revise(self.llm, self.story, "注文", **options)["story"]
 
     def whole(self, **answer):
         return self.revise({"fields": {}, "characters": [], "add": [], "remove": [], **answer})
@@ -430,6 +432,176 @@ class ReviseTest(unittest.TestCase):
         self.assertEqual(self.llm.prompts, [])
         with self.assertRaises(LLMError):
             self.whole(characters=[{"number": 1, "name": "ガク"}])
+
+
+PNG = b"\x89PNG\r\n\x1a\n"
+
+
+class FakePainter:
+    label = note = "試験"
+    edits = True
+
+    def __init__(self):
+        self.calls, self.error = [], None
+
+    def paint(self, text, base):
+        self.calls.append((text, base and base.read_bytes()))
+        if self.error:
+            raise self.error
+        return PNG + str(len(self.calls)).encode()
+
+
+class ImageTest(Base):
+    def setUp(self):
+        super().setUp()
+        self.painter = FakePainter()
+        self.app = App(self.store, self.llm)
+        self.app.painters.current = lambda: self.painter
+        self.data = self.store.stories()[0]
+        self.mio, self.gaku = (p["key"] for p in self.data["characters"])
+
+    def paint(self, subject="", order="", edit=True):
+        return self.app.paint(self.story, stories.clean_story(self.data), subject, order, edit)
+
+    def files(self):
+        return sorted(p.read_bytes() for p in self.store.pictures.iterdir())
+
+    def test_remake_keeps_old_ones_and_can_go_back(self):
+        self.paint()
+        self.paint(order="もっと暗く")
+        first, second = self.store.images(self.story)
+        self.assertEqual([(i["chosen"], i["note"]) for i in (first, second)], [(0, ""), (1, "もっと暗く")])
+        self.assertEqual([base for _, base in self.painter.calls], [None, PNG + b"1"])
+        self.store.choose_image(first["id"])
+        self.assertEqual(self.store.session_images(self.id)["cover"], first["id"])
+        self.store.delete_image(first["id"])
+        self.assertEqual(self.store.session_images(self.id)["cover"], second["id"])
+        self.assertEqual(self.files(), [PNG + b"2"])
+        self.store.delete_story(self.story)
+        self.assertEqual((self.files(), self.store.session_images(self.id)["cover"]), ([], None))
+
+    def test_only_what_the_player_may_see_is_sent(self):
+        self.llm.answers = [{"look": "白髪の男"}]
+        self.assertEqual(self.paint(self.mio)["look"], "白髪の男")
+        text = self.painter.calls[0][0]
+        self.assertIn("白髪の男", text)
+        for hidden in ("ミオ", "合鍵", "吹雪", "停電"):
+            self.assertNotIn(hidden, text)
+        self.assertNotIn("合鍵", self.llm.prompts[0][1])
+
+    def test_picture_follows_the_person_through_renaming(self):
+        self.llm.answers = [{"look": "若い男"}]
+        self.paint(self.gaku, order="x")
+        self.data["characters"][1]["name"] = "ガクト"
+        self.store.save_story(stories.clean_story(self.data), self.story)
+        self.assertEqual(self.store.session_images(self.id)["people"], [None, self.store.images(self.story)[0]["id"]])
+
+    def test_old_data_gets_keys_and_is_matched_by_name(self):
+        with self.store._open() as db:
+            for table, column in (("stories", "data"), ("sessions", "story")):
+                data = json.loads(db.execute(f"SELECT {column} FROM {table}").fetchone()[0])
+                for person in data["characters"]:
+                    del person["key"], person["look"]
+                db.execute(f"UPDATE {table} SET {column} = ?", (json.dumps(data),))
+        self.store = Store(self.store.path)
+        key = self.store.stories()[0]["characters"][1]["key"]
+        image = self.store.add_image(self.story, key, PNG, "png", "")
+        self.assertEqual(self.store.session_images(self.id)["people"], [None, image])
+        prompt.system_prompt(self.store.view(self.id))
+
+    def test_way_without_edit_draws_anew(self):
+        self.paint()
+        self.painter.edits = False
+        self.paint(order="もっと暗く")
+        text, base = self.painter.calls[1]
+        self.assertIsNone(base)
+        self.assertNotIn("添えた絵", text)
+        self.assertIn("もっと暗く", text)
+
+    def test_failure_leaves_nothing(self):
+        self.painter.error = LLMError("断られた")
+        with self.assertRaises(LLMError):
+            self.paint()
+        self.painter.error = None
+        self.assertEqual(self.store.images(self.story), [])
+        self.paint()  # 失敗した後も、もう一度作れる
+        with self.assertRaises(NotFound):
+            self.store.add_image(999, "", PNG, "png", "")
+        self.assertEqual(self.files(), [PNG + b"2"])
+
+
+class PainterTest(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.folder = Path(folder.name)
+
+    def script(self, text):
+        path = self.folder / "cli.py"
+        path.write_text("import json, os, pathlib, sys\nsys.stdin.reconfigure(encoding='utf-8')\n" + text, encoding="utf-8")
+        return path
+
+    def test_codex(self):
+        thread = "01a2ab48-08d0-79b2-a1e1-cc81f289a34b"
+        made = self.folder / "generated_images" / thread
+        script = self.script(f"""
+print(json.dumps({{"type": "thread.started", "thread_id": "{thread}"}}))
+print(json.dumps({{"type": "item.completed", "item": {{"type": "agent_message", "text": "cannot"}}}}))
+if "赤い丸" in sys.stdin.read():
+    folder = pathlib.Path({str(made)!r})
+    folder.mkdir(parents=True)
+    (folder / "a.png").write_bytes({PNG!r} + ("-i" in sys.argv and b"edit" or b"new"))
+""")
+        start = [sys.executable, str(script), "--json"]
+        entry = {"name": "codex", "type": "codex", "command": start, "edit": [*start, "-i", "{base}"]}
+        codex = images.Painter(entry)
+        with mock.patch.dict("os.environ", {"CODEX_HOME": str(self.folder)}):
+            self.assertEqual(codex.paint("赤い丸", None), PNG + b"new")
+            self.assertFalse(made.exists())
+            self.assertEqual(codex.paint("赤い丸", script), PNG + b"edit")
+            with self.assertRaisesRegex(LLMError, "cannot"):
+                codex.paint("青い丸", None)
+        with self.assertRaisesRegex(ValueError, "--json"):
+            images.Painter({**entry, "command": ["codex"]})
+
+    def test_command(self):
+        script = str(self.script(f"pathlib.Path(sys.argv[1], 'x.png').write_bytes({PNG!r} + sys.stdin.read().encode()"
+                                 " + b''.join(pathlib.Path(p).read_bytes() for p in sys.argv[2:]))"))
+        entry = {"name": "手元", "command": [sys.executable, script, "{out}"]}
+        command = images.Painter(entry)
+        self.assertEqual((command.paint("山", None), command.edits), (PNG + "山".encode(), False))
+        base = self.folder / "base.png"
+        base.write_bytes(b"old")
+        command = images.Painter({**entry, "edit": [*entry["command"], "{base}"]})
+        self.assertEqual((command.paint("山", base), command.edits), (PNG + "山".encode() + b"old", True))
+        with self.assertRaisesRegex(LLMError, "受け取れません"):
+            images.Painter({**entry, "command": [sys.executable, "-c", "pass", "{out}"]}).paint("山", None)
+        for wrong in ({"command": ["a"]}, {"command": "a {out}"}, {"edit": ["a", "{out}"]}, {"timeout": 0}, {"name": ""}):
+            with self.assertRaises(ValueError):
+                images.Painter({**entry, **wrong})
+
+    def test_ways_come_from_the_file(self):
+        store = Store(self.folder / "t.sqlite3")
+        file = self.folder / "painters.json"
+        painters = images.Painters(store, file)
+        ids = lambda: [o["id"] for o in painters.state()["options"]]
+        self.assertEqual((ids(), painters.state()["error"], painters.current().type), (["codex"], "", "codex"))
+        good = {"name": "手元", "command": ["a", "{out}"]}
+        text = json.dumps([good, {"name": "誤り", "command": ["a"]}, good, *images.DEFAULT])
+        file.write_text(text, encoding="utf-8")
+        images.Painters(store, file)
+        self.assertEqual(file.read_text(encoding="utf-8"), text)  # 書いた内容を上書きしない
+        self.assertEqual(ids(), ["手元", "codex"])  # 起動し直さなくても効く
+        self.assertEqual(painters.current().label, "codex")
+        self.assertRegex(painters.state()["error"], "誤り.*重複")
+        self.assertFalse(painters.choose("誤り"))
+        self.assertTrue(painters.choose("手元"))
+        self.assertEqual(painters.current().label, "手元")
+        file.write_text(json.dumps(images.DEFAULT), encoding="utf-8")
+        with self.assertRaisesRegex(LLMError, "手元"):  # 黙って codex に送らない
+            painters.current()
+        file.write_text("[", encoding="utf-8")
+        self.assertEqual(ids(), [])
 
 
 class FakeStudio(BaseHTTPRequestHandler):
@@ -661,3 +833,23 @@ class ServerTest(Base):
 
 if __name__ == "__main__":
     unittest.main()
+
+    def test_images_over_http(self):
+        path = f"/api/stories/{self.story}/images/upload?subject="
+        def send(data, kind="image/png", path=path):
+            connection = http.client.HTTPConnection("127.0.0.1", self.server.server_address[1], timeout=10)
+            connection.request("POST", path, data, {"Content-Type": kind})
+            response = connection.getresponse()
+            result = response.status, response.read()
+            connection.close()
+            return result
+        self.assertEqual(send(b"<svg/>")[0], 400)
+        self.assertEqual(send(PNG, path=path + "../x")[0], 400)
+        self.assertEqual(send(PNG, path="/api/stories/999/images/upload")[0], 404)
+        self.assertEqual(send(PNG, "text/plain")[0], 400)
+        image = json.loads(send(PNG + b"1" * 2_000_000)[1])["images"][0]["id"]
+        self.assertEqual(json.loads(self.call("GET", f"/api/sessions/{self.id}")[1])["images"], {"cover": image, "people": [None, None]})
+        self.assertEqual(self.call("GET", "/images/999")[0], 404)
+        self.assertNotIn("file", json.loads(self.call("GET", "/api/stories")[1])[0]["images"][0])
+        self.assertEqual(self.call("PUT", "/api/painter", {"kind": "x"})[0], 400)
+        self.assertEqual(self.call("DELETE", f"/api/images/{image}")[0], 200)
