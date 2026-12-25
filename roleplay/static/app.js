@@ -369,23 +369,107 @@ function prose(text, names, open) {
   }));
 }
 
+// 台詞の「」か、内心の（）。roleplay/prompt.py の MARKS と同じ形にしておく
+const MARKS = /「[^」]*」|[（(](?:[^（()）]|[（(][^（()）]*[）)])*(?:[）)]|$)/g;
+
+/** プレーヤーの発言。台詞、行動、内心を見分けられるようにする。 */
+function mine(text) {
+  const parts = [];
+  let from = 0;
+  for (const match of text.matchAll(MARKS)) {
+    parts.push(text.slice(from, match.index), h(match[0][0] === '「' ? 'span.said' : 'span.thought', {}, match[0]));
+    from = match.index + match[0].length;
+  }
+  return h('div.mine', {}, ...parts, text.slice(from));
+}
+
+// 保存する発言は「台詞」、行動、（内心）の形。入力の ＊行動＊ は、送るときにこの形へ直す。
+const FREE_MARKS = new RegExp(`${MARKS.source}|[＊*]([^＊*\\n]*)(?:[＊*]|$)`, 'gm');
+const wrapSaid = t => `「${t.replace(/^「([^「」]*)」?$/, '$1').replaceAll('「', '『').replaceAll('」', '』')}」`;
+const join = texts => texts.reduce((all, t) => all + (!all || /[」）]$/.test(all) || /^[「（]/.test(t) ? '' : '\n') + t, '');
+
+/** 自由な欄の文章を、保存する形にする。記号のない部分は会話。「」を使っていれば小説風とみなし、行動にする。 */
+function fromFree(text) {
+  const marks = [...text.matchAll(FREE_MARKS)];
+  if (marks.some(m => m[0][0] === '「')) return text.replace(FREE_MARKS, (all, act) => act ?? all).trim();
+  const parts = [];
+  let from = 0;
+  const said = t => { if (/[^\s。、]/.test(t)) parts.push(wrapSaid(t.trim())); };
+  for (const m of marks) {
+    said(text.slice(from, m.index));
+    parts.push((m[1] ?? m[0]).trim());
+    from = m.index + m[0].length;
+  }
+  said(text.slice(from));
+  return join(parts.filter(Boolean));
+}
+
+/** 保存した発言を、自由な欄で書いたときの形に戻す。 */
+function toFree(text) {
+  const marks = [...text.matchAll(MARKS)];
+  if (marks.some(m => m[0][0] === '「')) return text;
+  const act = t => t.replace(/[^\n]+/g, line => line.trim() && `＊${line.trim()}＊`);
+  let free = '', from = 0;
+  for (const m of marks) {
+    free += act(text.slice(from, m.index)) + m[0];
+    from = m.index + m[0].length;
+  }
+  return free + act(text.slice(from));
+}
+
+const PARTS = {
+  free: { label: '自由', hint: '話す言葉をそのまま書く。＊行動＊ と（内心）も混ぜられる', wrap: fromFree },
+  said: { label: '会話', hint: '口に出す言葉', wrap: wrapSaid },
+  act: { label: '行動', hint: 'すること、表情', wrap: t => t.replace(/^[＊*]([^＊*]*)[＊*]$/, '$1') },
+  thought: { label: '内心', hint: '誰にも伝わらない考えや気持ち', wrap: t => `（${t.replace(/^[（(]([^（()）]*)[）)]$/, '$1').replace(/[（(]/g, '〔').replace(/[）)]/g, '〕')}）` },
+};
+
+/** 自由に書く欄と、種類の付いた欄を並べた入力。上から順につなげて、1つの発言にする。書きかけは key で残す。 */
+function composer(key, submit) {
+  const box = h('div.parts');
+  let parts = [];
+  try { parts = JSON.parse(sessionStorage.getItem(key)) ?? []; } catch { /* 読めない書きかけは捨てる */ }
+  const save = () => sessionStorage.setItem(key, JSON.stringify(parts));
+  const text = () => join(parts.map(p => [p.kind, p.text.trim()]).filter(([, t]) => t).map(([kind, t]) => PARTS[kind].wrap(t)).filter(Boolean));
+  const focus = (i = 0) => box.querySelectorAll('textarea')[i]?.focus({ preventScroll: true });
+  function set(next) {
+    parts = next.length ? next : [{ kind: 'free', text: '' }];
+    save();
+    box.replaceChildren(...parts.map((p, i) => {
+      const { label, hint } = PARTS[p.kind];
+      const alone = parts.length === 1 && p.kind === 'free';
+      return h('div.part', {}, !alone && h('span.kind', {}, label),
+        h('textarea', {
+          rows: alone ? 2 : 1, maxLength: 4000, ariaLabel: alone ? '発言' : `${i + 1}番目の${label}`, placeholder: hint, value: p.text,
+          oninput: e => { p.text = e.target.value; save(); },
+          onkeydown: e => {
+            if (e.key === 'Enter' && (e.ctrlKey || e.metaKey) && !e.isComposing) { e.preventDefault(); submit(); }
+          },
+        }),
+        !alone && h('button.plain', { type: 'button', ariaLabel: `${i + 1}番目の${label}を消す`, onclick: () => {
+          set(parts.filter(other => other !== p));
+          focus(Math.max(0, i - 1));
+        } }, '×'));
+    }));
+  }
+  const add = h('div.add', {}, ['said', 'act', 'thought', 'free'].map(kind => h('button', { type: 'button', onclick: () => {
+    // 何も書いていない自由な欄だけなら、それを置き換える
+    set([...(parts.length === 1 && parts[0].kind === 'free' && !parts[0].text.trim() ? [] : parts), { kind, text: '' }]);
+    focus(parts.length - 1);
+    box.scrollTop = box.scrollHeight;
+  } }, `＋${PARTS[kind].label}`)));
+  set(parts.filter(p => PARTS[p?.kind] && typeof p.text === 'string'));
+  return { box, add, text, set, focus, get parts() { return parts; } };
+}
+
 async function sessionPage(id, token) {
   let session = await api('GET', `/sessions/${id}`);
   let writing = false;
   const log = h('div', { ariaLive: 'polite' });
-  const draftKey = `message-${id}`;
-  const input = h('textarea', {
-    rows: 2, maxLength: 4000, required: true, ariaLabel: '台詞や行動', placeholder: '台詞や行動を自由に書く',
-    value: sessionStorage.getItem(draftKey) ?? '',
-    oninput: () => sessionStorage.setItem(draftKey, input.value),
-    onkeydown: e => {
-      if (e.key === 'Enter' && (e.ctrlKey || e.metaKey) && !e.isComposing) { e.preventDefault(); form.requestSubmit(); }
-    },
-  });
+  const input = composer(`parts-${id}`, () => form.requestSubmit());
   const sendButton = h('button.main', {}, '送る');
-  const setInput = text => { input.value = text; sessionStorage.setItem(draftKey, text); };
+  const setInput = text => input.set([{ kind: 'free', text }]);
 
-  const mine = text => h('div.mine', {}, text);
   function draw() {
     const last = session.turns.at(-1).n;
     log.replaceChildren(...session.turns.map(t => h('section.turn', {},
@@ -401,7 +485,7 @@ async function sessionPage(id, token) {
     const next = session.turns.find(t => t.n === to + 1).player;
     await api('POST', `/sessions/${id}/rewind`, { to });
     session = await api('GET', `/sessions/${id}`);
-    if (!input.value.trim()) setInput(next);
+    if (!input.text()) setInput(toFree(next));
     draw();
     input.focus();
   }
@@ -419,6 +503,7 @@ async function sessionPage(id, token) {
     let body = waiting;
     const live = h('section.turn', {}, mine(player), body);
     log.append(live);
+    const sent = input.parts;
     if (!again) setInput('');
     toBottom();
     let failure = '接続が途中で切れました。画面を読み込み直してください。';
@@ -454,20 +539,23 @@ async function sessionPage(id, token) {
     sendButton.disabled = false;
     if (failure) {
       say(failure);
-      if (!again && !input.value.trim()) setInput(player);
+      if (!again && !input.text()) input.set(sent);
     }
     try { session = await api('GET', `/sessions/${id}`); } catch (error) { say(error.message); }
     // 接続だけが切れて、返事は保存されていた場合
-    if (failure && !again && session.turns.at(-1).player === player && input.value === player) setInput('');
+    if (failure && !again && session.turns.at(-1).player === player && input.text() === player) setInput('');
     if (token === page) draw();
   }
 
   const form = h('form', { onsubmit: event => {
     event.preventDefault();
-    if (input.value.trim()) write(input.value.trim(), false);
-  } }, input, sendButton);
+    const text = input.text();
+    if (text.length > 4000) say('発言は 4000 字までです。');
+    else if (text) write(text, false);
+    else input.focus();
+  } }, input.box, h('div.row', {}, input.add, sendButton));
   draw();
-  requestAnimationFrame(() => { toBottom(); input.focus({ preventScroll: true }); });
+  requestAnimationFrame(() => { toBottom(); input.focus(); });
   return [
     h('div.head', {}, h('div', {}, h('h1', {}, session.story.title), h('p.soft', {}, `${session.title} / ${session.player}`)),
       h('button', { type: 'button', onclick: action(() => openMemory(id)) }, '記憶')),

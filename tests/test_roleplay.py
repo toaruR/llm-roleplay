@@ -239,6 +239,34 @@ class PromptTest(Base):
         self.assertEqual(prompt.rank("井戸", []), [])
 
 
+class ThoughtTest(Base):
+    def test_split(self):
+        for text, expected in {
+            "手帳を取る。（寒気がした）「これ、誰の?」（怪しい）": ("手帳を取る。\n「これ、誰の?」", "寒気がした / 怪しい"),
+            "「まさか（笑）」と言う": ("「まさか（笑）」と言う", ""),
+            "(半角)歩く": ("歩く", "半角"),
+            "歩く（閉じ忘れ「台詞」": ("歩く", "閉じ忘れ「台詞」"),
+            "（外（中）外）歩く": ("歩く", "外（中）外"),
+            "やあ": ("やあ", ""), "（）": ("", ""),
+        }.items():
+            with self.subTest(text):
+                self.assertEqual(prompt.split_thoughts(text), expected)
+
+    def test_thoughts_are_marked_now_and_dropped_later(self):
+        self.play("歩く（ミオが怪しい）", "（黙っていよう）")
+        text = prompt.turn_prompt(self.store.view(self.id), "（逃げたい）")
+        self.assertEqual(text.count("怪しい"), 1)  # 試験用の返事が繰り返した分だけ
+        self.assertNotIn("プレーヤー: \n", text)
+        self.assertIn("(何も言わず、何もしない)\nプレーヤーの内心(誰にも伝わらない): 逃げたい", text)
+
+    def test_facts_from_thoughts_belong_to_the_player(self):
+        self.play("歩く（ミオが怪しい）", "2")
+        self.llm.answers = [{**EMPTY, "facts": [{"content": "リンはミオを疑っている", "knowers": ["ミオ", "ガク"], "turn": 1, "thought": True}]}]
+        memory.update(self.store, self.llm, self.id)
+        self.assertIn("プレーヤーの内心(誰にも伝わらない): ミオが怪しい", self.llm.prompts[0][1])
+        self.assertEqual(self.fact("リンはミオを疑っている")["knowers"], ["プレーヤー"])
+
+
 class MemoryTest(Base):
     def test_extracts_every_interval_and_maps_names(self):
         self.play("1")

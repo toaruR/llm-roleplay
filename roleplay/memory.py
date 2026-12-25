@@ -23,7 +23,8 @@ def _object(properties: dict) -> dict:
 
 FACT_SCHEMA = _object({
     "facts": {"type": "array", "items": _object(
-        {"content": {"type": "string"}, "knowers": _STRINGS, "turn": {"type": "integer"}, "terms": _STRINGS})},
+        {"content": {"type": "string"}, "knowers": _STRINGS, "turn": {"type": "integer"}, "terms": _STRINGS,
+         "thought": {"type": "boolean"}})},
     "changed": {"type": "array", "items": {"type": "integer"}},
     "learned": {"type": "array", "items": _object({"id": {"type": "integer"}, "knowers": _STRINGS})},
     "beats": {"type": "array", "items": {"type": "integer"}},
@@ -47,6 +48,8 @@ FACT_SYSTEM = f"""あなたはロールプレイの記録係です。新しい�
   - terms: 後で別の言葉で話題にされても、この事実を探せるようにする言葉を 3〜5 個。同じ意味の言葉、まとめた呼び方、
     その物や出来事の役割など、content にない言い方だけを短く書く。人物の名前は入れない。
     例: 「ミオは羅針盤をガクに預けた」なら「方位磁針、約束の品、預かり物、お守り」。
+  - thought: 「{PLAYER}の内心」だけから分かる事実なら true、それ以外は false。内心は誰にも伝わっていないので、
+    他の事実に混ぜず、別の事実に分ける。後まで残る考えや気持ちだけを書き、その場限りのものは書かない。
 - changed: 既にある事実のうち、新しい会話で正しくなくなったものの id。新しい状態は facts に書く。
 - learned: 既にある事実を、新しい会話で新たに知った人物。id と、加わった人物の名前。
 - beats: 予定された出来事のうち、新しい会話の中で実際に起きたものの番号。予告や準備だけなら入れない。"""
@@ -80,7 +83,7 @@ def _fact_prompt(view: dict, through: int, room: int | None) -> str:
     story = view["story"]
     turns = [t for t in view["turns"] if view["remembered"] < t["n"] <= through]
     waiting = _waiting(view)
-    new = transcript(turns)
+    new = transcript(turns, thoughts=True)
     facts = view["facts"] if room is None else pick_facts(view["facts"], new, room * FACT_SHARE)
     return "\n\n".join([
         "# 登場人物\n" + "、".join([p["name"] for p in story["characters"]] + [PLAYER])
@@ -109,7 +112,8 @@ def extract(store, llm, view: dict) -> None:
             break
     answer = llm.ask_json(FACT_SYSTEM, prompt, FACT_SCHEMA)
     known = {f["id"] for f in view["facts"]}
-    facts = [(f["content"].strip(), _known_as(f["knowers"], view),
+    # 内心は、LLM が知っている人物を付け間違えても、プレーヤーだけのものにする
+    facts = [(f["content"].strip(), [PLAYER] if f.get("thought") else _known_as(f["knowers"], view),
               f["turn"] if view["remembered"] < f["turn"] <= through else through, _terms(f))
              for f in answer["facts"] if f["content"].strip()]
     learned = {l["id"]: _known_as(l["knowers"], view) for l in answer["learned"] if l["id"] in known}

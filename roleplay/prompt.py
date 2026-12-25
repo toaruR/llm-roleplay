@@ -29,6 +29,9 @@ NARRATOR = f"""あなたはロールプレイの語り手です。地の文と�
 # 語り方
 - {PLAYER}の台詞、行動、気持ち、選択を勝手に書かない。{PLAYER}が動ける余地を残して止める。
   今回の発言は既に画面に出ているので、その中の台詞を繰り返さず、続きから書く。
+- 今回の発言では、「」の中が{PLAYER}の台詞、それ以外は行動。「」がなくても、話しかける言葉だと分かるものは台詞として読む。
+- 「{PLAYER}の内心」は、口にも顔にも出していない考えや気持ち。登場人物は誰も気づかない。内心に答える、言い当てる、
+  内心を知っているような台詞や仕草をする、のどれも書かない。地の文の雰囲気に、それとなく映すだけにする。
 - 地の文は{PLAYER}の視点で書く。{PLAYER}に見えるもの、聞こえるもの、既に知っていることだけを書く。
   登場人物の過去、考え、気持ち、目的、嘘は、設定にあっても地の文で説明しない。表情、仕草、声、台詞など、
   外から分かる形で表す。{PLAYER}のいない場所の出来事は書かない。{PLAYER}を指すときは「あなた」と書く。
@@ -92,12 +95,39 @@ def _plot(view: dict) -> str:
     return "\n".join(lines)
 
 
-def transcript(turns: list[dict]) -> str:
+# 台詞の「」か、内心の（）。内心は、閉じ忘れたら最後までとみなし、台詞や行動として漏れないようにする。
+# 画面の色分け(static/app.js の MARKS)と同じ形にしておく。
+MARKS = re.compile(r"「[^」]*」|[（(](?:[^（()）]|[（(][^（()）]*[）)])*(?:[）)]|$)")
+
+
+def split_thoughts(text: str) -> tuple[str, str]:
+    """プレーヤーの発言を、登場人物に伝わる部分と、内心に分ける。台詞の中の（）は台詞のまま残す。"""
+    thoughts = []
+
+    def take(match: re.Match) -> str:
+        if match[0][0] == "「":
+            return match[0]
+        thoughts.append(re.sub(r"^[（(]|[）)]$", "", match[0]).strip())
+        return "\n"
+
+    shown = MARKS.sub(take, text)
+    return re.sub(r"\s*\n\s*", "\n", shown).strip(), " / ".join(t for t in thoughts if t)
+
+
+def _said(text: str) -> str:
+    """プレーヤーの発言を、内心を分けて書く。"""
+    shown, thoughts = split_thoughts(text)
+    return (shown or "(何も言わず、何もしない)") + (f"\n{PLAYER}の内心(誰にも伝わらない): {thoughts}" if thoughts else "")
+
+
+def transcript(turns: list[dict], thoughts: bool = False) -> str:
+    """会話の記録。内心は、頼まれたときだけ入れる。"""
     parts = []
     for turn in turns:
         parts.append(f"[ターン{turn['n']}]")
-        if turn["player"]:
-            parts.append(f"{PLAYER}: {turn['player']}")
+        player = _said(turn["player"]) if thoughts and turn["player"] else split_thoughts(turn["player"])[0]
+        if player:
+            parts.append(f"{PLAYER}: {player}")
         parts.append(turn["reply"])
     return "\n".join(parts)
 
@@ -135,7 +165,7 @@ def _search(view: dict, old: list[dict], player: str, query: str) -> list[dict]:
 
     会話に出ない言い方で聞かれても、事実に付けた別の言い方から、その事実が生まれたターンにたどり着ける。
     """
-    texts = [t["player"] + "\n" + t["reply"] for t in old]
+    texts = [split_thoughts(t["player"])[0] + "\n" + t["reply"] for t in old]
     place = {t["n"]: i for i, t in enumerate(old)}
     facts = [f for f in view["facts"] if f["source"] in place and f["source"] > 0]
     by_fact = list(dict.fromkeys(place[facts[i]["source"]] for i in rank(player, _fact_texts(facts))))
@@ -186,7 +216,7 @@ def turn_prompt(view: dict, player: str, room: int | None = None) -> str:
             _block("覚えていること", facts),
             _block("関係しそうな過去の会話(抜粋)", transcript(found)),
             _block("直近の会話", transcript(recent)),
-            f"# 今回の{PLAYER}の発言\n{player}",
+            f"# 今回の{PLAYER}の発言\n{_said(player)}",
             "この発言に続く場面を書いてください。",
         ]))
 

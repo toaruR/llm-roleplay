@@ -80,15 +80,23 @@ button.name:hover:not(:disabled), button.name:focus-visible { color: var(--accen
 .known { margin: 0; padding-left: 1.3em; }
 .known li { margin-bottom: 4px; }
 .mine { margin: 26px 0 22px 15%; padding: 10px 16px; background: var(--mine); border-radius: 8px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.mine .said { color: var(--accent); }
+.mine .thought { color: var(--soft); font-style: italic; }
 .tools { display: flex; justify-content: flex-end; min-height: 30px; }
 .tools button { opacity: .55; }
 .turn:hover .tools button, .tools button:focus-visible { opacity: 1; }
 .waiting { color: var(--soft); font-size: 14px; animation: breathe 1.8s ease-in-out infinite; }
 @keyframes breathe { 50% { opacity: .4; } }
 .compose { position: sticky; bottom: 0; padding: 12px 0 16px; background: var(--bg); border-top: 1px solid var(--line); }
-.compose form { display: flex; gap: 10px; align-items: flex-end; }
-.compose textarea { max-height: 9lh; }
-.compose .main { flex: none; }
+.parts { display: grid; gap: 6px; max-height: 45vh; margin: -4px; padding: 4px; overflow-y: auto; }
+.part { display: flex; gap: 8px; align-items: flex-start; }
+.part .kind { flex: none; width: 3em; padding-top: 7px; font-size: 13px; color: var(--soft); }
+.part .plain { flex: none; }
+.compose textarea { min-height: 0; max-height: 9lh; }
+.compose .row { margin-top: 8px; }
+.add { display: flex; flex-wrap: wrap; gap: 6px; }
+.add button { padding: 4px 10px; font-size: 13px; }
+.compose .main { flex: none; margin-left: auto; }
 .compose .soft { margin-top: 4px; }
 
 dialog { width: min(640px, calc(100vw - 32px)); max-height: 86vh; padding: 22px 24px; border: 1px solid var(--line); border-radius: 10px; background: var(--bg); color: var(--ink); }
