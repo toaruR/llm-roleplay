@@ -24,7 +24,13 @@ a { color: var(--accent); }
 .top nav a.on { color: var(--ink); background: var(--mine); }
 .llm { display: flex; gap: 6px; margin-left: auto; min-width: 0; }
 .llm select { width: auto; min-width: 0; max-width: 300px; }
-.llm button { flex: none; }
+.llm button, #settings { flex: none; }
+#settings { margin-left: -18px; }
+.switch { display: flex; gap: 10px; align-items: center; margin: 18px 0 6px; cursor: pointer; }
+.switch input { appearance: none; flex: none; width: 40px; height: 22px; margin: 0; padding: 2px; border: 1px solid var(--soft); border-radius: 11px; background: var(--bg); cursor: pointer; }
+.switch input::before { content: ""; display: block; width: 16px; height: 16px; border-radius: 50%; background: var(--soft); transition: transform .15s; }
+.switch input:checked { border-color: var(--accent); background: var(--accent); }
+.switch input:checked::before { background: var(--panel); transform: translateX(18px); }
 main { max-width: 860px; margin: 0 auto; padding: 28px 20px 60px; }
 h1 { margin: 0; font-size: 22px; line-height: 1.4; text-wrap: balance; }
 h2 { margin: 32px 0 10px; font-size: 16px; }
@@ -95,6 +101,8 @@ button.name:hover:not(:disabled), button.name:focus-visible { color: var(--accen
 .mine .said { color: var(--accent); }
 .mine .thought { color: var(--soft); font-style: italic; }
 .tools { display: flex; justify-content: flex-end; min-height: 30px; }
+.retry { margin: 8px 0 14px; padding: 12px; border: 1px solid var(--line); border-radius: 8px; }
+.retry .row { margin-top: 10px; }
 .tools button { opacity: .55; }
 .turn:hover .tools button, .tools button:focus-visible { opacity: 1; }
 .waiting { color: var(--soft); font-size: 14px; animation: breathe 1.8s ease-in-out infinite; }
@@ -125,7 +133,8 @@ dialog > p.soft { margin-bottom: 12px; }
 @media (max-width: 640px) {
   main { padding-inline: 16px; }
   .top { flex-wrap: wrap; gap: 4px 12px; height: auto; padding: 8px 14px; }
-  .llm { width: 100%; }
+  .llm { order: 1; width: 100%; }
+  #settings { margin-left: auto; }
   .llm select { flex: 1; max-width: none; }
   .rule { grid-template-columns: 1fr 1fr; }
   .rule input { grid-column: 1 / -1; }

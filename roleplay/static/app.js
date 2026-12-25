@@ -4,6 +4,16 @@ const toast = document.getElementById('toast');
 /** 並べる中身から、出さないもの(null など)を除く。除かないと、null という文字が画面に出る。 */
 const shown = children => children.flat().filter(c => c !== null && c !== undefined && c !== false);
 
+let enterSends = true; // 画面全体の設定。false なら、Enter で改行、Ctrl+Enter で送信
+
+/** 会話の入力欄のキー操作。日本語の変換を決める Enter では送らず、Shift+Enter はいつも改行にする。 */
+const enterToSend = send => event => {
+  if (event.key !== 'Enter' || event.isComposing || event.shiftKey) return;
+  event.preventDefault();
+  if ((event.ctrlKey || event.metaKey) === enterSends) document.execCommand('insertText', false, '\n'); // 元に戻す操作が効くように、直接は書き換えない
+  else if (!event.repeat) send();
+};
+
 /** 要素を作る。文字は必ずテキストとして入れるので、物語の内容が HTML として動くことはない。 */
 function h(tag, props = {}, ...children) {
   const [name, ...classes] = tag.split('.');
@@ -62,6 +72,32 @@ function field(label, name, value, { note, rows, ...props } = {}) {
 function choose(name, value, options, props = {}) {
   return h('select', { name, ...props }, options.map(([v, label]) => h('option', { value: v, selected: v === value }, label)));
 }
+
+// 画面全体の設定
+
+const keyNote = h('span'); // 会話の画面に置く、キー操作の説明
+
+function useSettings(settings) {
+  enterSends = settings.enter_sends;
+  keyNote.textContent = enterSends ? 'Enter で送信、Ctrl+Enter で改行。' : 'Ctrl+Enter で送信、Enter で改行。';
+}
+
+function openSettings() {
+  const toggle = h('input', { type: 'checkbox', role: 'switch', checked: enterSends, onchange: async () => {
+    toggle.disabled = true;
+    try { useSettings(await api('PUT', '/settings', { enter_sends: toggle.checked })); } catch (error) { say(error.message); }
+    toggle.checked = enterSends;
+    toggle.disabled = false;
+    toggle.focus();
+  } });
+  const box = h('dialog', { onclose: () => box.remove(), onclick: event => { if (event.target === box) box.close(); } },
+    h('div.row', {}, h('h2', { style: 'margin:0' }, '設定'), h('button.push', { type: 'button', onclick: () => box.close() }, '閉じる')),
+    h('label.switch', {}, toggle, h('span', {}, 'Enter で送信する')),
+    h('p.soft', {}, 'オンなら Enter で送信、Ctrl+Enter で改行。オフなら逆になります。会話の入力欄と、返事を作り直す注文の欄で使います。'));
+  document.body.append(box);
+  box.showModal();
+}
+document.getElementById('settings').addEventListener('click', openSettings);
 
 // LLM の選択
 
@@ -546,9 +582,7 @@ function composer(key, submit) {
         h('textarea', {
           rows: alone ? 2 : 1, maxLength: 4000, ariaLabel: alone ? '発言' : `${i + 1}番目の${label}`, placeholder: hint, value: p.text,
           oninput: e => { p.text = e.target.value; save(); },
-          onkeydown: e => {
-            if (e.key === 'Enter' && (e.ctrlKey || e.metaKey) && !e.isComposing) { e.preventDefault(); submit(); }
-          },
+          onkeydown: enterToSend(submit),
         }),
         !alone && h('button.plain', { type: 'button', ariaLabel: `${i + 1}番目の${label}を消す`, onclick: () => {
           set(parts.filter(other => other !== p));
@@ -579,8 +613,21 @@ async function sessionPage(id, token) {
     log.replaceChildren(...session.turns.map(t => h('section.turn', {},
       t.player && mine(t.player), prose(t.reply, session.names, person => openPerson(id, person, t.n), session.images.people),
       h('div.tools', {},
-        t.n === last && t.n > 0 && h('button.plain', { type: 'button', disabled: writing, onclick: () => write(t.player, true) }, '返事を作り直す'),
+        t.n === last && t.n > 0 && h('button.plain', { type: 'button', disabled: writing, onclick: event => retry(t, event.target.parentElement) }, '返事を作り直す'),
         t.n < last && h('button.plain', { type: 'button', disabled: writing, onclick: action(() => rewind(t.n)) }, 'ここまで戻る')))));
+  }
+
+  let order = ''; // 作り直しの注文。失敗したら、書いたものを残してもう一度出す
+  function retry(turn, tools) {
+    const text = h('textarea', { rows: 2, maxLength: 1000, value: order, ariaLabel: 'どう直すか', placeholder: '例: 手紙はもうシエラに渡したので、手元にはない',
+      oninput: () => { order = text.value; },
+      onkeydown: enterToSend(() => again.requestSubmit()) });
+    const again = h('form.retry', { onsubmit: event => { event.preventDefault(); write(turn.player, true); } },
+      h('label', {}, 'どう直すか', h('span.soft', {}, '空欄なら、注文なしで書き直す'), text),
+      h('div.row', {}, h('button.main', {}, '作り直す'), h('button', { type: 'button', onclick: () => { order = ''; draw(); input.focus(); } }, 'やめる')));
+    tools.replaceWith(again);
+    text.focus({ preventScroll: true });
+    toBottom(); // 作り直せるのは最後の返事だけなので、一番下まで送れば、下に固定した入力欄に隠れない
   }
 
   async function rewind(to) {
@@ -613,7 +660,7 @@ async function sessionPage(id, token) {
     let failure = '接続が途中で切れました。画面を読み込み直してください。';
     try {
       const response = await fetch(`/api/sessions/${id}/turns`, {
-        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ player, again }),
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ player, again, order: again ? order.trim() : '' }),
       });
       if (!response.ok) throw new Error((await response.json()).error);
       let text = '', buffer = '';
@@ -650,6 +697,8 @@ async function sessionPage(id, token) {
     if (failure && !again && session.turns.at(-1).player === player && input.text() === player) setInput('');
     if (token !== page) return;
     draw();
+    if (failure && again) log.lastElementChild.querySelector('.tools button')?.click();
+    else order = '';
     // 人物の情報を見ているときや、欄を書いている途中なら動かさない
     if (!document.querySelector('dialog[open]') && !document.activeElement?.matches('input, textarea, select')) input.focus();
   }
@@ -668,7 +717,7 @@ async function sessionPage(id, token) {
       h('button', { type: 'button', onclick: action(() => openMemory(id)) }, '記憶')),
     picture(session.images.cover, 'cover'),
     log,
-    h('div.compose', {}, form, h('p.soft', {}, 'Ctrl+Enter で送信。', llmNote)),
+    h('div.compose', {}, form, h('p.soft', {}, keyNote, llmNote)),
   ];
 }
 
@@ -806,4 +855,5 @@ async function render() {
 }
 addEventListener('hashchange', () => { scrollTo(0, 0); render(); });
 loadLLM();
-render();
+useSettings({ enter_sends: true });
+api('GET', '/settings').then(useSettings).catch(error => say(error.message)).finally(render);

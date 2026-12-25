@@ -832,6 +832,20 @@ class ServerTest(Base):
         self.assertEqual(self.turn(player="やあ"), [{"text": "返"}, {"text": "事"}, {"done": True}])
         self.assertEqual(self.replies(), [("やあ", "返事1")])
 
+    def test_again_with_an_order_shows_the_old_reply(self):
+        self.play("渡す")
+        self.turn(player="", again=True, order="手紙は手元にない")
+        text = self.llm.prompts[-1][1]
+        self.assertIn("# 前に書いた返事(作り直す)\n渡すへの返事", text)
+        self.assertIn("# 作り直しの注文(必ず守る)\n手紙は手元にない\n\n「作り直しの注文」に合わせて", text)
+        self.assertNotIn("続く場面を書いてください", text)
+        self.assertEqual(self.replies(), [("渡す", "返事1")])
+        self.turn(player="", again=True)
+        self.assertNotIn("作り直", self.llm.prompts[-1][1])
+        self.turn(player="次", order="無視する")
+        self.assertNotIn("無視する", self.llm.prompts[-1][1])
+        self.assertEqual(self.call("POST", f"/api/sessions/{self.id}/turns", {"player": "", "again": True, "order": 3})[0], 400)
+
     def test_again_replaces_only_on_success(self):
         self.play("1", "2")
         self.remember(2, [("二回目の話", [])])
@@ -875,6 +889,15 @@ class ServerTest(Base):
         self.assertEqual([(s["label"], len(s["history"])) for s in states], [("世の中", 0), ("ミオ", 0), ("ガク", 1)])
         self.assertEqual(self.call("DELETE", f"/api/sessions/{id}")[0], 200)
         self.assertEqual(self.call("GET", f"/api/sessions/{id}")[0], 404)
+
+    def test_settings_keep_the_connection_and_hide_the_token(self):
+        read = lambda: json.loads(self.call("GET", "/api/settings")[1])
+        self.assertEqual(read(), {"enter_sends": True})
+        self.store.save_settings({"url": "http://x", "token": "secret"})
+        self.assertEqual(json.loads(self.call("PUT", "/api/settings", {"enter_sends": False})[1]), {"enter_sends": False})
+        self.assertEqual(read(), {"enter_sends": False})
+        self.assertEqual(self.store.settings(), {"url": "http://x", "token": "secret", "enter_sends": False})
+        self.assertEqual(self.call("PUT", "/api/settings", {"enter_sends": "x"})[0], 400)
 
     def test_revise_api_does_not_save(self):
         self.llm.answers = [{"change": {"voice": "老獪"}, "note": "直した"}]

@@ -103,20 +103,21 @@ class App:
                 self._painting.discard((story_id, subject))
         return {"images": self.pictures(story_id), "look": person["look"] if person else ""}
 
-    def reply(self, id: int, player: str, again: bool, on_text) -> None:
+    def reply(self, id: int, player: str, again: bool, on_text, order: str = "") -> None:
         """返事を作って保存する。保存できるまで、前の返事は消さない。"""
         self.claim(id)
         try:
-            view = self.store.view(id)
+            view, before = self.store.view(id), ""
             n = view["last"] + 1
             if again:
                 n = view["last"]
                 if n < 1:
                     raise Conflict
-                player = player or view["turns"][-1]["player"]
+                player, before = player or view["turns"][-1]["player"], view["turns"][-1]["reply"]
                 view = self.store.view(id, n - 1)
             system = prompt.system_prompt(view)
-            text = self.llm.stream(system, prompt.turn_prompt(view, player, self.llm.room(system)), on_text)
+            text = self.llm.stream(
+                system, prompt.turn_prompt(view, player, self.llm.room(system), before, order if again else ""), on_text)
             self.store.add_turn(id, n, view["epoch"], player, text)
         finally:
             self.release(id)
@@ -268,6 +269,15 @@ class Handler(BaseHTTPRequestHandler):
         self.app.llm.connect(f"{parts.scheme}://{parts.netloc}", token)
         return self.app.llm.state()
 
+    def preferences(self, *, body=None, **_):
+        """画面全体の設定。LLM の接続先やトークンと同じところに保存するので、決まった項目だけを返す。"""
+        store = self.app.store
+        if body is not None:
+            if type(body.get("enter_sends")) is not bool:
+                raise Invalid("設定の形が正しくありません。")
+            store.save_settings({**store.settings(), "enter_sends": body["enter_sends"]})
+        return {"enter_sends": store.settings().get("enter_sends", True)}
+
     # 物語とプロファイル
 
     def draft(self, *, body, **_):
@@ -282,6 +292,7 @@ class Handler(BaseHTTPRequestHandler):
     def turn(self, id, *, body, **_):
         again = body.get("again") is True
         player = _message(body, "player", empty=again)
+        order = _message(body, "order", 1000, empty=True)
         self.app.store.view(id)
         self.send_response(200)
         self.send_header("Content-Type", "application/x-ndjson; charset=utf-8")
@@ -298,7 +309,7 @@ class Handler(BaseHTTPRequestHandler):
                 pass  # 画面を閉じても、返事は最後まで作って保存する
 
         try:
-            self.app.reply(id, player, again, lambda text: send({"text": text}))
+            self.app.reply(id, player, again, lambda text: send({"text": text}), order)
             send({"done": True})
         except LLMError as error:
             send({"error": str(error)})
@@ -341,6 +352,8 @@ class Handler(BaseHTTPRequestHandler):
 STREAMED = object()
 ID = r"/(\d+)"
 ROUTES = [
+    ("GET", "/api/settings", lambda h, **_: h.preferences()),
+    ("PUT", "/api/settings", Handler.preferences),
     ("GET", "/api/llm", lambda h, **_: h.app.llm.state()),
     ("PUT", "/api/llm", Handler.choose_llm),
     ("PUT", "/api/llm/server", Handler.connect_llm),

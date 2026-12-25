@@ -182,8 +182,10 @@ def pick_facts(facts: list[dict], query: str, chars: float, count: int | None = 
     return [facts[i] for i in sorted(kept)]
 
 
-def turn_prompt(view: dict, player: str, room: int | None = None) -> str:
-    """ターンごとに変わる部分。長すぎるときは、古い直近の会話から減らし、減らした分は検索で補う。"""
+def turn_prompt(view: dict, player: str, room: int | None = None, before: str = "", order: str = "") -> str:
+    """order があれば、前の返事 before を注文に合わせて書き直させる。
+
+    ターンごとに変わる部分。長すぎるときは、古い直近の会話から減らし、減らした分は検索で補う。"""
     limit = PROMPT_CHARS if room is None else min(room, PROMPT_CHARS)
     recent = recent_turns(view)
     query = player + "\n" + (recent[-1]["reply"] if recent else "")
@@ -205,9 +207,11 @@ def turn_prompt(view: dict, player: str, room: int | None = None) -> str:
             _block("関係しそうな過去の会話(抜粋)", transcript(found)),
             _block("直近の会話", transcript(recent)),
             f"# 今回の{USER}の発言\n{_said(player)}",
+            order and _block("前に書いた返事(作り直す)", before),
             hearts,
             manner,
-            "この発言に続く場面を書いてください。",
+            _block("作り直しの注文(必ず守る)", order),
+            instruction("reply_again") if order else "この発言に続く場面を書いてください。",
         ]))
 
     count = MAX_FOUND
