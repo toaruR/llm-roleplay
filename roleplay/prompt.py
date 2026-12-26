@@ -16,6 +16,8 @@ FOUND_CHARS = 700
 ANSWER_CHARS = 3000  # 質問への答えのうち、新しいものから渡す量
 MIN_RECENT = 4  # 検索結果を減らしてでも残す、直近のターン数
 PROMPT_CHARS = 40_000
+# 展開の速さごとの、指示文と、「要所は必ず起こす」で出来事の間に空けるターン数
+PACES = {"slow": ("pace_slow", "3〜6"), "normal": ("pace_normal", "2〜4"), "fast": ("pace_fast", "1〜2")}
 
 
 def _block(title: str, text: str) -> str:
@@ -72,11 +74,15 @@ def _manner(story: dict, known: dict) -> str:
     return "\n".join(f"- {label}: {text}" for label, text in lines if text)
 
 
+def _pace(story: dict) -> tuple[str, str]:
+    return PACES[story.get("pace", "normal")]  # 前の版で始めたセッションには、ない
+
+
 def _plot(view: dict) -> str:
     story = view["story"]
     if story["mode"] == "seed" or not story["plot"]:
         return ""
-    lines = [instruction(f"plot_{story['mode']}")]
+    lines = [instruction(f"plot_{story['mode']}", GAP=_pace(story)[1])]
     for i, beat in enumerate(story["plot"]):
         lines.append(f"{i + 1}. [{'済み' if i in view['beats'] else 'まだ'}] {beat}")
     return "\n".join(lines)
@@ -232,6 +238,8 @@ def turn_prompt(view: dict, player: str, room: int | None = None, before: str = 
         _block("登場人物にいない人物(モブ)", instruction(extras)),
         hearts,
         manner,
+        # 注文や展開の指示があるときは、どこまで進めるかをそちらで決める
+        "" if order or lead else _block("展開の速さ(必ず守る)", instruction(_pace(view["story"])[0])),
         lead and _block("展開の指示(必ず起こす)", lead) + "\n\n" + instruction("reply_lead"),
         _block("作り直しの注文(必ず守る)", order),
         instruction("reply_again") if order else "この発言に続く場面を書いてください。",

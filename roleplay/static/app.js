@@ -222,6 +222,7 @@ function pictureBox(storyId, subject, images, read, drafted) {
 // 物語
 
 const MODES = [['guide', 'ゆるく導く'], ['must', '要所は必ず起こす'], ['seed', 'きっかけだけ']];
+const PACES = [['slow', 'じっくり'], ['normal', 'ふつう'], ['fast', '速い']];
 const EXTRAS = [['none', '出さない'], ['allow', '必要なら出してよい']];
 const KINDS = ['世界のルール', 'プレーヤーの行動制限', '描写の範囲', '語り方の決まり'];
 let draft = null; // 下書きを編集画面へ渡す
@@ -258,16 +259,17 @@ async function storiesPage() {
   ];
 }
 
-const STORY_FIELDS = ['title', 'world', 'opening', 'player_role', 'narrator_voice', 'narrator_length', 'mode', 'extras', 'art_style', 'world_arc'];
+const STORY_FIELDS = ['title', 'world', 'opening', 'player_role', 'narrator_voice', 'narrator_length', 'mode', 'pace', 'extras', 'art_style', 'world_arc'];
 const PERSON_FIELDS = ['name', 'alias', 'look', 'personality', 'voice', 'length', 'sample', 'goal', 'relations', 'arc'];
 
 async function storyPage(id) {
-  let story = { characters: [], rules: [], plot: [], mode: 'guide', extras: 'none' };
+  let story = { characters: [], rules: [], plot: [], mode: 'guide' };
   if (id === 'new') { story = draft ?? story; }
   else {
     story = (await api('GET', '/stories')).find(s => s.id === Number(id));
     if (!story) throw new Error('この物語は見つかりません。');
   }
+  story = { pace: 'normal', extras: 'none', ...story }; // 前の版で作った物語には、ない
   const sessions = story.sessions ?? 0;
   const painter = id === 'new' ? null : await painterChoice();
   // 注文で設定を並べ直しても、絵の欄は作り直さない。作っている途中の絵や、付けたばかりの絵が消えないようにする
@@ -402,11 +404,12 @@ const missing = (from, to) => from.rules.filter(r => !to.rules.some(x => same(x,
       item('世の中が変わるきっかけ', 'world_arc', { rows: 2, placeholder: '例: 神託が偽物だと広まったら、村人は教会を疑い始める', note: '何が起きると、世界や集団の考え方がどう変わるか。空欄でもよい' }),
       item('展開', 'plot', { rows: 4, note: '起こしたい出来事を順に、1行に1件' }),
       mark(h('label', {}, '展開の強さ', choose('mode', story.mode, MODES)), !same(story.mode, before?.mode)),
+      mark(h('label', {}, '展開の速さ', h('span.soft', {}, '1回の返事で、話をどこまで進めるか'), choose('pace', story.pace, PACES)), !same(story.pace, before?.pace)),
       mark(h('label', {}, 'モブ', h('span.soft', {}, '見張りの兵や宿の客など、下の登場人物にいない脇役を、語り手が出してよいか'), choose('extras', story.extras, EXTRAS)), !same(story.extras, before?.extras)),
       h('h2', {}, '登場人物'), people, h('button', { type: 'button', onclick: () => addPerson() }, '登場人物を加える'),
       h('h2', {}, '規制'), rules, h('button', { type: 'button', onclick: () => addRule() }, '規制を加える'),
       h('div.bar', {}, h('button.main', {}, '保存する'), h('a.button', { href: '#/stories' }, '戻る'),
-        sessions > 0 && h('span.soft', {}, `始めているセッション ${sessions} 件に効くのは、絵、語りの口調と量、台詞の量、モブだけです。`)));
+        sessions > 0 && h('span.soft', {}, `始めているセッション ${sessions} 件に効くのは、絵、語りの口調と量、台詞の量、展開の速さ、モブだけです。`)));
     read = () => ({
       ...values(form, STORY_FIELDS),
       plot: lines(form.querySelector('[name=plot]').value),

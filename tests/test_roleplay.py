@@ -192,7 +192,7 @@ class PromptTest(Base):
         view["story"] = stories.clean_story({**STORY, "narrator_voice": "講談調", "narrator_length": "300字", "characters": people})
         text = prompt.turn_prompt(view, "やあ")
         self.assertIn("# 今回の返事の書き方(必ず守る)\n- 地の文の口調: 講談調\n- 地の文の量(返事全体の合計): 300字\n"
-                      "- ミオの台詞の量: ひと言だけ\n- 大男の台詞の量: 3文\n\nこの発言に続く", text)
+                      "- ミオの台詞の量: ひと言だけ\n- 大男の台詞の量: 3文\n\n# 展開の速さ", text)
         for key in ("narrator_voice", "narrator_length"):  # 前の版で始めたセッション
             del view["story"][key]
         self.assertNotIn("地の文の", prompt.turn_prompt(view, "やあ"))
@@ -224,6 +224,21 @@ class PromptTest(Base):
         self.assertNotIn("モブ", prompt.turn_prompt(view, "なぜ?", ask=True))
         del view["story"]["extras"]  # 前の版で始めたセッション
         self.assertIn("新しく出して話させ", prompt.turn_prompt(view, "やあ"))
+
+    def test_pace_is_chosen_per_story_and_reaches_running_sessions(self):
+        self.assertEqual(stories.clean_story({**STORY, "pace": "x"})["pace"], "normal")
+        for pace, part, gap in (("slow", "少しだけ進める", "3〜6"), ("normal", "状況を1つ", "2〜4"), ("fast", "どんどん進める", "1〜2")):
+            self.store.save_story(stories.clean_story({**STORY, "pace": pace}), self.story)
+            view = self.store.view(self.id)
+            text = prompt.turn_prompt(view, "やあ")
+            self.assertIn(part, text)
+            self.assertIn(f"{gap} ターンほど空け", text)
+        # どこまで進めるかを、注文、展開の指示、質問のほうで決めるとき
+        for text in (prompt.turn_prompt(view, "やあ", before="前", order="短く"), prompt.turn_prompt(view, "【展開：雪がやむ】"),
+                     prompt.turn_prompt(view, "なぜ?", ask=True)):
+            self.assertNotIn("展開の速さ", text)
+        del view["story"]["pace"]  # 前の版で始めたセッション
+        self.assertIn("状況を1つ", prompt.turn_prompt(view, "やあ"))
 
     def test_contains_settings_knowledge_and_plot_state(self):
         self.play("鍵を置く")
@@ -262,8 +277,8 @@ class PromptTest(Base):
         self.play("赤い鍵を井戸に落とした", *["長" * 300 for _ in range(12)])
         self.remember(13, [(f"どうでもよい出来事その{i}", []) for i in range(70)])
         view = self.store.view(self.id)  # あらすじはまだない
-        text = prompt.turn_prompt(view, "井戸のことを聞く", 5000)
-        self.assertLessEqual(len(text), 5000)
+        text = prompt.turn_prompt(view, "井戸のことを聞く", 5400)
+        self.assertLessEqual(len(text), 5400)
         self.assertIn("赤い鍵を井戸に落とした", text.split("# 直近の会話")[0])
         self.assertEqual([f"[ターン{n}]" in text for n in (9, 10, 13)], [False, True, True])
 
@@ -401,7 +416,7 @@ class HeartTest(Base):
         self.assertEqual(self.now(), {"ミオ": "リンを信じている", "": "村は教会を疑う"})
         text = prompt.turn_prompt(self.store.view(self.id), "x")
         self.assertIn("# 心境と世の中の今(設定より優先)\n## 世の中\n- 今: 村は教会を疑う(ターン2から)\n"
-                      "## ミオ\n- 今: リンを信じている(ターン1から)\n\nこの発言に続く", text)
+                      "## ミオ\n- 今: リンを信じている(ターン1から)\n\n# 展開の速さ", text)
         self.play("3")
         self.update(self.shift("ミオ", "リンを信じている", 3))  # 同じ内容なら加えない
         self.assertIn("- 今: リンを信じている", self.llm.prompts[-1][1])
