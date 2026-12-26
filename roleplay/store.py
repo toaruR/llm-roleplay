@@ -79,7 +79,7 @@ def _dump(value) -> str:
 
 
 def _with_manner(mine: dict, now: dict | None) -> dict:
-    """写し取った設定のうち、語りの口調と文章量だけを、物語の今の内容にする。物語が消えていれば写しのまま使う。"""
+    """写し取った設定のうち、語りの口調と文章量、モブを出すかだけを、物語の今の内容にする。物語が消えていれば写しのまま使う。"""
     if now is None:
         return mine
     by_key = {p["key"]: p for p in now["characters"]}
@@ -88,7 +88,8 @@ def _with_manner(mine: dict, now: dict | None) -> dict:
     for person in mine["characters"]:
         same = by_key.get(person["key"]) if "key" in person else by_name.get(person["name"])
         people.append({**person, "length": same.get("length", "")} if same else person)
-    return {**mine, **{k: now.get(k, "") for k in ("narrator_voice", "narrator_length")}, "characters": people}
+    return {**mine, **{k: now.get(k, "") for k in ("narrator_voice", "narrator_length")},
+            "extras": now.get("extras", "none"), "characters": people}
 
 
 class Store:

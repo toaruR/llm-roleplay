@@ -8,6 +8,7 @@ from .instructions import USER, instruction
 from .llm import LLMError
 
 MODES = {"guide": "ゆるく導く", "must": "要所は必ず起こす", "seed": "きっかけだけ"}
+EXTRAS = {"none": "出さない", "allow": "必要なら出してよい"}  # 登場人物にいない脇役(モブ)
 KINDS = ["世界のルール", "プレーヤーの行動制限", "描写の範囲", "語り方の決まり"]
 TARGETS = ["物語全体", "世界観", "展開"]
 
@@ -56,6 +57,7 @@ def clean_story(raw: dict) -> dict:
         raise Invalid("始まりの場面を入力してください。")
     story["plot"] = _lines(raw, "plot")
     story["mode"] = raw.get("mode") if raw.get("mode") in MODES else "guide"
+    story["extras"] = raw.get("extras") if raw.get("extras") in EXTRAS else "none"
     story["characters"] = []
     for item in _list(raw, "characters", 30):
         if not isinstance(item, dict):
@@ -107,6 +109,7 @@ STORY_SCHEMA = _object({
     **{key: _STRING for key in STORY_TEXT},
     "plot": _STRINGS,
     "mode": {"type": "string", "enum": list(MODES)},
+    "extras": {"type": "string", "enum": list(EXTRAS)},
     "characters": {"type": "array", "items": _object(
         {**{key: _STRING for key in CHARACTER_TEXT}, "secrets": _STRINGS})},
     "rules": {"type": "array", "items": _object(

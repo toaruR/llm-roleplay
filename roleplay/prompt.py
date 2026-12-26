@@ -220,6 +220,8 @@ def turn_prompt(view: dict, player: str, room: int | None = None, before: str = 
     answers = _block("語り手が答えた設定", _answers(view))
     lead = "" if ask else split_player(player)[2]
 
+    extras = "extras_allow" if view["story"].get("extras") == "allow" else "extras_none"
+
     ending = [
         f"# 今回の質問\n{player}",
         "この質問に答えてください。物語の続きは書かないでください。\n"
@@ -227,6 +229,7 @@ def turn_prompt(view: dict, player: str, room: int | None = None, before: str = 
     ] if ask else [
         f"# 今回の{USER}の発言\n{_said(player)}",
         order and _block("前に書いた返事(作り直す)", before),
+        _block("登場人物にいない人物(モブ)", instruction(extras)),
         hearts,
         manner,
         lead and _block("展開の指示(必ず起こす)", lead) + "\n\n" + instruction("reply_lead"),

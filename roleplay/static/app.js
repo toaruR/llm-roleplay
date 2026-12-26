@@ -222,6 +222,7 @@ function pictureBox(storyId, subject, images, read, drafted) {
 // 物語
 
 const MODES = [['guide', 'ゆるく導く'], ['must', '要所は必ず起こす'], ['seed', 'きっかけだけ']];
+const EXTRAS = [['none', '出さない'], ['allow', '必要なら出してよい']];
 const KINDS = ['世界のルール', 'プレーヤーの行動制限', '描写の範囲', '語り方の決まり'];
 let draft = null; // 下書きを編集画面へ渡す
 
@@ -257,11 +258,11 @@ async function storiesPage() {
   ];
 }
 
-const STORY_FIELDS = ['title', 'world', 'opening', 'player_role', 'narrator_voice', 'narrator_length', 'mode', 'art_style', 'world_arc'];
+const STORY_FIELDS = ['title', 'world', 'opening', 'player_role', 'narrator_voice', 'narrator_length', 'mode', 'extras', 'art_style', 'world_arc'];
 const PERSON_FIELDS = ['name', 'alias', 'look', 'personality', 'voice', 'length', 'sample', 'goal', 'relations', 'arc'];
 
 async function storyPage(id) {
-  let story = { characters: [], rules: [], plot: [], mode: 'guide' };
+  let story = { characters: [], rules: [], plot: [], mode: 'guide', extras: 'none' };
   if (id === 'new') { story = draft ?? story; }
   else {
     story = (await api('GET', '/stories')).find(s => s.id === Number(id));
@@ -401,10 +402,11 @@ const missing = (from, to) => from.rules.filter(r => !to.rules.some(x => same(x,
       item('世の中が変わるきっかけ', 'world_arc', { rows: 2, placeholder: '例: 神託が偽物だと広まったら、村人は教会を疑い始める', note: '何が起きると、世界や集団の考え方がどう変わるか。空欄でもよい' }),
       item('展開', 'plot', { rows: 4, note: '起こしたい出来事を順に、1行に1件' }),
       mark(h('label', {}, '展開の強さ', choose('mode', story.mode, MODES)), !same(story.mode, before?.mode)),
+      mark(h('label', {}, 'モブ', h('span.soft', {}, '見張りの兵や宿の客など、下の登場人物にいない脇役を、語り手が出してよいか'), choose('extras', story.extras, EXTRAS)), !same(story.extras, before?.extras)),
       h('h2', {}, '登場人物'), people, h('button', { type: 'button', onclick: () => addPerson() }, '登場人物を加える'),
       h('h2', {}, '規制'), rules, h('button', { type: 'button', onclick: () => addRule() }, '規制を加える'),
       h('div.bar', {}, h('button.main', {}, '保存する'), h('a.button', { href: '#/stories' }, '戻る'),
-        sessions > 0 && h('span.soft', {}, `始めているセッション ${sessions} 件に効くのは、絵、語りの口調と量、台詞の量だけです。`)));
+        sessions > 0 && h('span.soft', {}, `始めているセッション ${sessions} 件に効くのは、絵、語りの口調と量、台詞の量、モブだけです。`)));
     read = () => ({
       ...values(form, STORY_FIELDS),
       plot: lines(form.querySelector('[name=plot]').value),
@@ -490,6 +492,8 @@ async function playPage() {
 
 /** 返事を段落に分ける。names はサーバーが返す名前の一覧で、長い順。open があれば、名前を押せるようにする。 */
 function prose(text, names, open, images = []) {
+  // 登場人物にいない人物の台詞。「彼は「…」」のような地の文と区別するため、行の全体が 呼び方「台詞」 のときだけ
+  const extra = line => line.match(/^([^\s「」『』（）、。…]{1,20}(?<![はがもをにでとの]))\s*(「[^」]*」)$/);
   const link = (name, person, props) => h('button.name', { type: 'button', title: `${name}について分かっていること`, onclick: action(() => open(person)), ...props }, name);
   const found = names.filter(n => n.pattern);
   const pattern = open && found.length > 0 && new RegExp(found.map(n => n.pattern).join('|'), 'g');
@@ -505,7 +509,8 @@ function prose(text, names, open, images = []) {
   };
   return h('div.prose', {}, lines(text).map(line => {
     const name = names.find(n => line.startsWith(n.text) && /^\s*[「『]/.test(line.slice(n.text.length)));
-    return name ? h('p.line', {}, picture(images[name.person], 'face'), h('b', {}, open ? link(name.text, name.person) : name.text), linked(line.slice(name.text.length).trim())) : h('p', {}, linked(line));
+    return name ? h('p.line', {}, picture(images[name.person], 'face'), h('b', {}, open ? link(name.text, name.person) : name.text), linked(line.slice(name.text.length).trim()))
+      : extra(line) ? h('p.line', {}, h('b', {}, extra(line)[1]), linked(extra(line)[2])) : h('p', {}, linked(line));
   }));
 }
 

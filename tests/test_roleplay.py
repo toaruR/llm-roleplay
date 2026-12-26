@@ -215,6 +215,16 @@ class PromptTest(Base):
         self.store.delete_story(self.story)
         self.assertEqual(self.store.view(self.id)["story"], before)
 
+    def test_extras_are_chosen_per_story_and_reach_running_sessions(self):
+        self.assertEqual(stories.clean_story({**STORY, "extras": "x"})["extras"], "none")
+        self.assertIn("新しく出して話させ", prompt.turn_prompt(self.store.view(self.id), "やあ"))
+        self.store.save_story(stories.clean_story({**STORY, "extras": "allow"}), self.story)
+        view = self.store.view(self.id)
+        self.assertIn("脇役を出してよい", prompt.turn_prompt(view, "やあ"))
+        self.assertNotIn("モブ", prompt.turn_prompt(view, "なぜ?", ask=True))
+        del view["story"]["extras"]  # 前の版で始めたセッション
+        self.assertIn("新しく出して話させ", prompt.turn_prompt(view, "やあ"))
+
     def test_contains_settings_knowledge_and_plot_state(self):
         self.play("鍵を置く")
         self.remember(1, [("リンは鍵を置いた", ["プレーヤー", "ガク"])], beats=[0])
