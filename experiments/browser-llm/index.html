@@ -1,0 +1,83 @@
+<!doctype html><html lang="ja"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>ブラウザの LLM</title>
+<style>:root{color-scheme:light dark}body{font:16px/1.8 sans-serif;max-width:42em;margin:2em auto;padding:0 1em}button,select{font:inherit;padding:.3em .8em}#s{font-weight:bold}.soft{opacity:.7;font-size:.9em}</style>
+<h1>ブラウザの LLM(試用)</h1>
+<p><select id="m"></select> <button id="load">読み込む</button></p>
+<p id="s"></p><p id="speed" class="soft"></p>
+<p><a href="http://127.0.0.1:8791/" target="_blank" rel="noopener">遊ぶ画面を開く</a></p>
+<p class="soft">遊んでいる間、このタブは閉じないでください。モデルは初回だけダウンロードし、このブラウザの中に残ります。遊ぶ画面は、今のデータの写しです。</p>
+<p><button id="clear">ダウンロードしたモデルを消す</button></p>
+<script type="module">
+import { Wllama } from './index.min.js';
+const $ = id => document.getElementById(id), base = 'https://huggingface.co/unsloth/';
+const MODELS = [
+  { name: 'Gemma 4 E4B', size: '約5.0GB', url: base + 'gemma-4-E4B-it-GGUF/resolve/main/gemma-4-E4B-it-Q4_K_M.gguf' },
+  { name: 'Gemma 4 E2B', size: '約3.1GB。軽いが質は下がる', url: base + 'gemma-4-E2B-it-GGUF/resolve/main/gemma-4-E2B-it-Q4_K_M.gguf' }];
+const CONTEXT = 16384, quiet = () => {};
+MODELS.forEach((m, i) => $('m').add(new Option(`${m.name}(${m.size})`, i)));
+const say = text => { $('s').textContent = text; };
+const post = async (path, body) => (await fetch(path, { method: 'POST', body: JSON.stringify(body) })).json();
+let w = null;
+say(!navigator.gpu ? 'このブラウザでは GPU(WebGPU)を使えません。Chrome か Edge で開いてください。' : 'まだ読み込んでいません。');
+
+$('load').onclick = async () => {
+  const model = MODELS[$('m').value];
+  $('load').disabled = $('m').disabled = $('clear').disabled = true;
+  try {
+    w = new Wllama({ default: new URL('./wllama.wasm', location).href }, { logger: { debug: quiet, log: quiet, warn: console.warn, error: console.error } });
+    say('準備しています…');
+    await w.loadModelFromUrl(model.url, { n_ctx: CONTEXT, n_parallel: 1, progressCallback: ({ loaded, total }) =>
+      say(loaded < total ? `ダウンロード中 ${(loaded / 1e9).toFixed(2)} / ${(total / 1e9).toFixed(2)} GB` : 'GPU に読み込んでいます…') });
+  } catch (error) {
+    say(`読み込めませんでした: ${error.message ?? error}`);
+    await w?.exit().catch(quiet); w = null;
+    $('load').disabled = $('m').disabled = $('clear').disabled = false;
+    return;
+  }
+  for (;;) {
+    say('待っています。遊ぶ画面で話しかけてください。');
+    try {
+      const job = await post('./next', { name: `${model.name}(ブラウザ)`, context: CONTEXT });
+      if (job.id) await work(job);
+    } catch (error) {
+      say(`start.py とつながりません。起動しているか確かめてください。(${error.message ?? error})`);
+      await new Promise(r => setTimeout(r, 3000));
+    }
+  }
+};
+
+async function work(job) {
+  const kind = job.response_format ? '記憶の更新など' : '返事';
+  say(`${kind}: 読んでいます…`);
+  const stop = new AbortController();
+  // 長く読んでいる間も、動いていることを知らせる。相手が待つのをやめていたら止める
+  const alive = setInterval(async () => { if (!(await post('./part', { id: job.id }).catch(() => ({ go: true }))).go) stop.abort(); }, 5000);
+  let finish = null, timings;
+  try {
+    const stream = await w.createChatCompletion({ messages: job.messages, stream: true, max_tokens: 2048, timings_per_token: true, abortSignal: stop.signal,
+      chat_template_kwargs: { enable_thinking: false }, ...(job.response_format && { response_format: job.response_format }) });
+    for await (const chunk of stream) {
+      const choice = chunk.choices?.[0];
+      timings = chunk.timings ?? timings;
+      if (choice?.delta?.content) {
+        say(`${kind}: 書いています…`);
+        if (!(await post('./part', { id: job.id, text: choice.delta.content })).go) { stop.abort(); return; }
+      }
+      finish = choice?.finish_reason ?? finish;
+    }
+    await post('./part', { id: job.id, finish: finish ?? 'stop' });
+  } catch (error) {
+    if (!stop.signal.aborted) await post('./part', { id: job.id, error: `ブラウザの LLM が失敗しました: ${error.message ?? error}` });
+  } finally {
+    clearInterval(alive);
+    if (timings) $('speed').textContent = `前回(${kind}): 読むのに ${(timings.prompt_ms / 1000).toFixed(0)} 秒(${timings.prompt_n} トークン)、書くのに ${(timings.predicted_ms / 1000).toFixed(0)} 秒(毎秒 ${timings.predicted_per_second.toFixed(0)} トークン)`;
+  }
+}
+
+$('clear').onclick = async () => {
+  if (!confirm('このページでダウンロードしたモデルを消しますか? 次に使うときは、ダウンロードし直しです。')) return;
+  const root = await navigator.storage.getDirectory(), names = [];
+  for await (const [name] of root.entries()) names.push(name);
+  for (const name of names) await root.removeEntry(name, { recursive: true });
+  say('消しました。');
+};
+</script></html>
