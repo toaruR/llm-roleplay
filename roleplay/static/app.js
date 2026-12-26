@@ -83,6 +83,31 @@ function useSettings(settings) {
   keyNote.textContent = enterSends ? 'Enter で送信、Ctrl+Enter で改行。' : 'Ctrl+Enter で送信、Enter で改行。';
 }
 
+// 本文の大きさ。画面の大きさは機器ごとに違うので、サーバーではなくブラウザに残す
+const READ = { key: 'read-size', normal: 17, min: 13, max: 28 };
+let readSize = READ.normal;
+
+function useReadSize(size) {
+  readSize = Number.isInteger(size) && size >= READ.min && size <= READ.max ? size : READ.normal;
+  document.documentElement.style.setProperty('--read', `${readSize}px`);
+}
+useReadSize(Number(localStorage.getItem(READ.key)));
+
+function readSettings() {
+  const now = h('span.soft');
+  const range = h('input', { type: 'range', min: READ.min, max: READ.max, step: 1, oninput: () => show(Number(range.value)) });
+  function show(size) {
+    useReadSize(size);
+    localStorage.setItem(READ.key, readSize);
+    range.value = readSize;
+    now.textContent = readSize === READ.normal ? `${readSize}(標準)` : readSize;
+  }
+  show(readSize);
+  return h('div', {}, h('label', {}, '本文の大きさ', now, range),
+    h('div.prose.sample', {}, h('p', {}, '窓の外では、まだ雪が降り続いている。')),
+    h('div.row', {}, h('span.soft', {}, 'この機器だけに効きます。'), h('button.plain.push', { type: 'button', onclick: () => show(READ.normal) }, '標準に戻す')));
+}
+
 function openSettings() {
   const toggle = h('input', { type: 'checkbox', role: 'switch', checked: enterSends, onchange: async () => {
     toggle.disabled = true;
@@ -95,7 +120,7 @@ function openSettings() {
     h('div.row', {}, h('h2', { style: 'margin:0' }, '設定'), h('button.push', { type: 'button', onclick: () => box.close() }, '閉じる')),
     h('label.switch', {}, toggle, h('span', {}, 'Enter で送信する')),
     h('p.soft', {}, 'オンなら Enter で送信、Ctrl+Enter で改行。オフなら逆になります。会話の入力欄と、返事を作り直す注文の欄で使います。'),
-    place.here && phoneSettings());
+    readSettings(), place.here && phoneSettings());
   document.body.append(box);
   box.showModal();
 }
@@ -642,16 +667,17 @@ function toFree(text) {
 }
 
 const PARTS = {
-  free: { label: '自由', hint: '話す言葉をそのまま書く。＊行動＊ と（内心）も混ぜられる', wrap: fromFree },
+  free: { label: '自由', hint: '話す言葉、＊行動＊、（内心）', wrap: fromFree },
   said: { label: '会話', hint: '口に出す言葉', wrap: wrapSaid },
   act: { label: '行動', hint: 'すること、表情', wrap: t => t.replace(/^[＊*]([^＊*]*)[＊*]$/, '$1') },
-  thought: { label: '内心', hint: '誰にも伝わらない考えや気持ち', wrap: t => `（${t.replace(/^[（(]([^（()）]*)[）)]$/, '$1').replace(/[（(]/g, '〔').replace(/[）)]/g, '〕')}）` },
-  lead: { label: '展開', hint: '物語に起こしたいこと。登場人物には聞こえない。例: シエラは弟を探しに行く', wrap: t => `【展開：${t.replace(/^【展開[：:]([^【】]*)】?$/, '$1').replaceAll('【', '〔').replaceAll('】', '〕')}】` },
+  thought: { label: '内心', hint: '伝わらない気持ち', wrap: t => `（${t.replace(/^[（(]([^（()）]*)[）)]$/, '$1').replace(/[（(]/g, '〔').replace(/[）)]/g, '〕')}）` },
+  lead: { label: '展開', hint: '物語に起こしたいこと', wrap: t => `【展開：${t.replace(/^【展開[：:]([^【】]*)】?$/, '$1').replaceAll('【', '〔').replaceAll('】', '〕')}】` },
 };
 
 /** 自由に書く欄と、種類の付いた欄を並べた入力。上から順につなげて、1つの発言にする。書きかけは key で残す。 */
 function composer(key, submit) {
-  const box = h('div.parts');
+  let last = null; // 最後に使った欄
+  const box = h('div.parts', { onfocusin: event => { if (event.target.matches('textarea')) last = event.target; } });
   let parts = [];
   try { parts = JSON.parse(sessionStorage.getItem(key)) ?? []; } catch { /* 読めない書きかけは捨てる */ }
   const save = () => sessionStorage.setItem(key, JSON.stringify(parts));
@@ -675,7 +701,16 @@ function composer(key, submit) {
         } }, '×'));
     }));
   }
-  const add = h('div.add', {}, ['said', 'act', 'thought', 'lead', 'free'].map(kind => h('button', { type: 'button', onclick: () => {
+  /** スマホでは打ちにくい ＊ を、書いている位置に入れる。文字を選んでいれば、両側に付ける。 */
+  function star() {
+    const target = last?.isConnected ? last : [...box.querySelectorAll('textarea')].at(-1);
+    target.focus({ preventScroll: true });
+    const chosen = target.value.slice(target.selectionStart, target.selectionEnd);
+    document.execCommand('insertText', false, chosen ? `＊${chosen}＊` : '＊');
+  }
+  const add = h('div.add', {}, h('button', { type: 'button', ariaLabel: '＊を入れる', title: '行動を囲む ＊ を入れる',
+    onpointerdown: event => event.preventDefault(), onmousedown: event => event.preventDefault(), // 押しても、スマホのキーボードを閉じない
+    onclick: star }, '＊'), ['said', 'act', 'thought', 'lead', 'free'].map(kind => h('button', { type: 'button', onclick: () => {
     // 何も書いていない自由な欄だけなら、それを置き換える
     set([...(parts.length === 1 && parts[0].kind === 'free' && !parts[0].text.trim() ? [] : parts), { kind, text: '' }]);
     focus(parts.length - 1);
@@ -749,7 +784,7 @@ async function sessionPage(id, token) {
   function openAsk() {
     if (writing) return;
     draw();
-    const text = h('textarea', { rows: 2, maxLength: 1000, value: question, ariaLabel: '語り手への質問', placeholder: '例: 砦の外へ誰も行きたがらないのはなぜ?',
+    const text = h('textarea', { rows: 2, maxLength: 1000, value: question, ariaLabel: '語り手への質問', placeholder: '例: 誰も外へ出ないのはなぜ?',
       oninput: () => { question = text.value; },
       onkeydown: enterToSend(() => form.requestSubmit()) });
     const form = h('form.retry', { onsubmit: event => { event.preventDefault(); if (question.trim()) ask(); else text.focus(); } },
@@ -790,7 +825,7 @@ async function sessionPage(id, token) {
 
   let order = ''; // 作り直しの注文。失敗したら、書いたものを残してもう一度出す
   function retry(turn, tools) {
-    const text = h('textarea', { rows: 2, maxLength: 1000, value: order, ariaLabel: 'どう直すか', placeholder: '例: 手紙はもうシエラに渡したので、手元にはない',
+    const text = h('textarea', { rows: 2, maxLength: 1000, value: order, ariaLabel: 'どう直すか', placeholder: '例: 手紙はもう渡してある',
       oninput: () => { order = text.value; },
       onkeydown: enterToSend(() => again.requestSubmit()) });
     const again = h('form.retry', { onsubmit: event => { event.preventDefault(); write(turn.player, true); } },
