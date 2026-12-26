@@ -62,6 +62,9 @@ CREATE TABLE IF NOT EXISTS images (
   story_id INTEGER NOT NULL REFERENCES stories(id) ON DELETE CASCADE,
   subject TEXT NOT NULL, file TEXT NOT NULL, note TEXT NOT NULL, chosen INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS images_story ON images(story_id);
+CREATE TABLE IF NOT EXISTS devices (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT NOT NULL, token TEXT NOT NULL UNIQUE, added_at REAL NOT NULL, seen_at REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS settings (id INTEGER PRIMARY KEY CHECK (id = 1), data TEXT NOT NULL);
 """
 
@@ -215,6 +218,28 @@ class Store:
     def save_settings(self, data: dict) -> None:
         with self._open(write=True) as db:
             db.execute("INSERT OR REPLACE INTO settings VALUES (1, ?)", (_dump(data),))
+
+    # 許可した機器。token は目印のハッシュ
+
+    def add_device(self, name: str, token: str) -> None:
+        with self._open(write=True) as db:
+            db.execute("INSERT INTO devices (name, token, added_at, seen_at) VALUES (?, ?, ?, ?)", (name, token, time.time(), time.time()))
+
+    def use_device(self, token: str) -> bool:
+        with self._open() as db:
+            row = db.execute("SELECT id, seen_at FROM devices WHERE token = ?", (token,)).fetchone()
+            if row and time.time() - row["seen_at"] > 60:
+                db.execute("UPDATE devices SET seen_at = ? WHERE id = ?", (time.time(), row["id"]))
+        return row is not None
+
+    def devices(self) -> list[dict]:
+        with self._open() as db:
+            return [dict(r) for r in db.execute("SELECT id, name, added_at, seen_at FROM devices ORDER BY id")]
+
+    def delete_device(self, id: int) -> None:
+        with self._open(write=True) as db:
+            if not db.execute("DELETE FROM devices WHERE id = ?", (id,)).rowcount:
+                raise NotFound
 
     # 物語とプロファイル
 

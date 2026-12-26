@@ -1,4 +1,4 @@
-"""この PC のブラウザからだけ使う HTTP サーバー。"""
+"""この PC のブラウザと、許可した家の中の機器から使う HTTP サーバー。"""
 
 import argparse
 import json
@@ -9,7 +9,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
-from . import images, memory, people, prompt, stories
+from . import images, memory, people, prompt, qr, stories
+from .devices import Devices, TooMany, home_address, is_home
 from .llm import Claude, LLMError, Switch
 from .store import Conflict, NotFound, Store
 from .stories import Invalid
@@ -17,6 +18,10 @@ from .stories import Invalid
 STATIC = Path(__file__).parent / "static"
 FILES = {"/": ("index.html", "text/html"), "/app.js": ("app.js", "text/javascript"),
          "/style.css": ("style.css", "text/css")}
+# 許可されていない機器にも見せるもの
+DOOR = {"/": ("pair.html", "text/html"), "/pair.js": ("pair.js", "text/javascript"), "/style.css": FILES["/style.css"]}
+ONLY_HERE = re.compile(r"/api/(llm/server|devices(/.*)?)")  # この PC からだけ使えるもの
+COOKIE = "roleplay_device"
 MAX_BODY = 1_000_000
 MAX_MESSAGE = 4000
 UPLOAD = re.compile(r"/api/stories/\d+/images/upload")
@@ -28,6 +33,8 @@ class App:
         self.painters = images.Painters(store, store.path.parent.resolve() / "painters.json")
         self._painting: set[tuple] = set()
         self.keeper = memory.Keeper(store, llm)
+        self.devices = Devices(store)
+        self.address = ""  # スマホで開くアドレス。受け付けていなければ空
         self._writing: set[int] = set()
         self._lock = threading.Lock()
 
@@ -146,6 +153,7 @@ def _message(body: dict, key: str, limit: int = MAX_MESSAGE, empty: bool = False
 
 class Handler(BaseHTTPRequestHandler):
     app: App
+    lan = False  # 家の中の機器からの受け口か
     protocol_version = "HTTP/1.1"
 
     def log_message(self, *_):
@@ -153,18 +161,20 @@ class Handler(BaseHTTPRequestHandler):
 
     # 応答
 
-    def _send(self, status: int, body: bytes, kind: str, cache: str = "no-store") -> None:
+    def _send(self, status: int, body: bytes, kind: str, cache: str = "no-store", cookie: str = "") -> None:
         self.send_response(status)
         self.send_header("Content-Type", kind if kind.startswith("image/") else f"{kind}; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", cache)
         self.send_header("X-Content-Type-Options", "nosniff")
+        if cookie:
+            self.send_header("Set-Cookie", cookie)
         self.send_header("Content-Security-Policy", "default-src 'self'; img-src 'self' data:; frame-ancestors 'none'")
         self.end_headers()
         self.wfile.write(body)
 
-    def _json(self, value, status: int = 200) -> None:
-        self._send(status, json.dumps(value, ensure_ascii=False).encode(), "application/json")
+    def _json(self, value, status: int = 200, cookie: str = "") -> None:
+        self._send(status, json.dumps(value, ensure_ascii=False).encode(), "application/json", cookie=cookie)
 
     # 受付
 
@@ -182,14 +192,19 @@ class Handler(BaseHTTPRequestHandler):
 
     def _handle(self, method: str) -> None:
         try:
-            body = self._body() if method in ("POST", "PUT") else {}
+            known = not self.lan or self.app.devices.known(self._token())
+            body = self._body(known) if method in ("POST", "PUT") else {}
             # 他のサイトを開いたブラウザから操作されるのを防ぐ
-            port = self.server.server_address[1]
-            hosts = {f"127.0.0.1:{port}", f"localhost:{port}"}
+            host, port = self.server.server_address[:2]
+            hosts = {f"{host}:{port}"} if self.lan else {f"127.0.0.1:{port}", f"localhost:{port}"}
             origin = self.headers.get("Origin")
             if self.headers.get("Host") not in hosts or (origin and urlsplit(origin).netloc not in hosts):
                 return self._json({"error": "この PC の画面からだけ使えます。"}, 403)
             url = urlsplit(self.path)
+            if not known:
+                return self._door(method, url.path, body)
+            if self.lan and ONLY_HERE.fullmatch(url.path):
+                return self._json({"error": "この操作は、PC の画面からだけできます。"}, 403)
             if method == "GET" and url.path in FILES:
                 name, kind = FILES[url.path]
                 return self._send(200, (STATIC / name).read_bytes(), kind)
@@ -212,16 +227,49 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"error": "他の操作と重なりました。画面を読み込み直してください。"}, 409)
         except LLMError as error:
             self._json({"error": str(error)}, 502)
+        except TooMany:
+            self._json({"error": "許可を待っている機器が多すぎます。少し待ってからやり直してください。"}, 429)
         except ConnectionError:
             self.close_connection = True
 
-    def _body(self) -> dict:
+    # 家の中の機器
+
+    def _token(self) -> str:
+        for part in (self.headers.get("Cookie") or "").split(";"):
+            name, _, value = part.strip().partition("=")
+            if name == COOKIE:
+                return value
+        return ""
+
+    def _door(self, method: str, path: str, body: dict) -> None:
+        """許可されていない機器への応答。許可を求めることだけができる。"""
+        if method == "GET" and path in DOOR:
+            name, kind = DOOR[path]
+            return self._send(200, (STATIC / name).read_bytes(), kind)
+        if method == "POST" and path == "/pair":
+            return self._json(self.app.devices.ask(self.client_address[0], self.headers.get("User-Agent") or ""))
+        if method == "POST" and path == "/pair/state":
+            state, token = self.app.devices.claim(_message(body, "secret", 100))
+            # 暗号化しないので Secure は付けられない
+            return self._json({"state": state}, cookie=token and f"{COOKIE}={token}; Path=/; Max-Age=34560000; HttpOnly; SameSite=Lax")
+        self._json({"error": "この機器は許可されていません。画面を読み込み直してください。"}, 401)
+
+    def device_list(self, **_):
+        address = self.app.address
+        return {"address": address, "qr": qr.matrix(address) if address else [],
+                "waiting": self.app.devices.waiting(), "devices": self.app.store.devices()}
+
+    def answer_device(self, *, body, **_):
+        if type(body.get("allow")) is not bool or not self.app.devices.answer(_message(body, "code", 4), body["allow"]):
+            raise Invalid("この求めは、もう取り消されたか、時間が切れています。")
+
+    def _body(self, known: bool = True) -> dict:
         try:
             length = int(self.headers.get("Content-Length") or 0)
         except ValueError:
             length = -1
         upload = UPLOAD.fullmatch(urlsplit(self.path).path) and self.headers.get_content_type().startswith("image/")
-        if not 0 <= length <= (images.MAX_BYTES if upload else MAX_BODY):
+        if not 0 <= length <= (1000 if not known else images.MAX_BYTES if upload else MAX_BODY):
             self.close_connection = True
             raise Invalid("送信された内容が大きすぎます。")
         raw = self.rfile.read(length)
@@ -373,6 +421,10 @@ class Handler(BaseHTTPRequestHandler):
 STREAMED = object()
 ID = r"/(\d+)"
 ROUTES = [
+    ("GET", "/api/place", lambda h, **_: {"here": not h.lan, "address": h.app.address}),
+    ("GET", "/api/devices", Handler.device_list),
+    ("PUT", "/api/devices/waiting", Handler.answer_device),
+    ("DELETE", "/api/devices" + ID, lambda h, id, **_: h.app.store.delete_device(id)),
     ("GET", "/api/settings", lambda h, **_: h.preferences()),
     ("PUT", "/api/settings", Handler.preferences),
     ("GET", "/api/llm", lambda h, **_: h.app.llm.state()),
@@ -424,9 +476,11 @@ class Server(ThreadingHTTPServer):
     daemon_threads = True
 
 
-def make_server(app: App, port: int) -> Server:
-    handler = type("BoundHandler", (Handler,), {"app": app})
-    return Server(("127.0.0.1", port), handler)
+def make_server(app: App, port: int, host: str = "127.0.0.1", lan: bool = False) -> Server:
+    server = Server((host, port), type("BoundHandler", (Handler,), {"app": app, "lan": lan}))
+    if lan:
+        app.address = "http://{}:{}/".format(*server.server_address)
+    return server
 
 
 def main() -> None:
@@ -435,6 +489,8 @@ def main() -> None:
     parser.add_argument("--data", type=Path, default=Path(__file__).parent.parent / "data")
     parser.add_argument("--model", help="claude に渡すモデル名(省略時は CLI の既定)")
     parser.add_argument("--no-browser", action="store_true")
+    parser.add_argument("--lan", nargs="?", const="", metavar="アドレス",
+                        help="家の中のスマホからも開けるようにする。アドレスは、自動で選んだものが違うときだけ指定する")
     args = parser.parse_args()
     store = Store(args.data / "roleplay.sqlite3")
     app = App(store, Switch(store, Claude(args.model)))
@@ -442,8 +498,20 @@ def main() -> None:
         server = make_server(app, args.port)
     except OSError:
         parser.exit(1, f"ポート {args.port} を使えません。既に起動しているか、--port で別の番号を指定してください。\n")
+    door = None
+    if args.lan is not None:
+        try:
+            address = args.lan or home_address()
+            if not is_home(address):
+                parser.exit(1, f"{address} は家の中のアドレスではないので使えません。--lan 192.168.0.10 のように指定してください。\n")
+            door = make_server(app, args.port, address, lan=True)
+        except OSError as error:
+            parser.exit(1, f"スマホからの接続を受け付けられません。--lan で、この PC のアドレスを指定してください。({error})\n")
+        threading.Thread(target=door.serve_forever, daemon=True).start()
     url = f"http://127.0.0.1:{args.port}/"
     print(f"{url} で起動しました。Ctrl+C で終了します。", flush=True)
+    if door:
+        print(f"スマホでは {app.address} を開きます。QR コードは画面の「設定」にあります。", flush=True)
     if not args.no_browser:
         webbrowser.open(url)
     try:
@@ -452,3 +520,5 @@ def main() -> None:
         pass
     finally:
         server.server_close()
+        if door:
+            door.server_close()

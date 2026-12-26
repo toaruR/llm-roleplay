@@ -45,6 +45,7 @@ async function api(method, path, body) {
   } catch {
     throw new Error('サーバーに接続できません。起動しているか確認してください。');
   }
+  if (response.status === 401) location.reload(); // PC で許可が取り消された。許可を求める画面に変わる
   const data = await response.json().catch(() => ({}));
   if (!response.ok) throw new Error(data.error ?? '処理できませんでした。');
   return data;
@@ -93,11 +94,84 @@ function openSettings() {
   const box = h('dialog', { onclose: () => box.remove(), onclick: event => { if (event.target === box) box.close(); } },
     h('div.row', {}, h('h2', { style: 'margin:0' }, '設定'), h('button.push', { type: 'button', onclick: () => box.close() }, '閉じる')),
     h('label.switch', {}, toggle, h('span', {}, 'Enter で送信する')),
-    h('p.soft', {}, 'オンなら Enter で送信、Ctrl+Enter で改行。オフなら逆になります。会話の入力欄と、返事を作り直す注文の欄で使います。'));
+    h('p.soft', {}, 'オンなら Enter で送信、Ctrl+Enter で改行。オフなら逆になります。会話の入力欄と、返事を作り直す注文の欄で使います。'),
+    place.here && phoneSettings());
   document.body.append(box);
   box.showModal();
 }
 document.getElementById('settings').addEventListener('click', openSettings);
+
+// スマホから遊ぶ。許可と取り消しは、サーバーのある PC の画面からだけできる
+
+let place = { here: false, address: '' };
+
+/** 1と0の行を、余白の付いた白黒の図にする。暗い画面でも読み取れるように、色は固定する。 */
+function qrPicture(rows) {
+  const make = (name, props) => {
+    const el = document.createElementNS('http://www.w3.org/2000/svg', name);
+    for (const [key, value] of Object.entries(props)) el.setAttribute(key, value);
+    return el;
+  };
+  const size = rows.length + 8;
+  const dots = rows.flatMap((row, y) => [...row].map((v, x) => v === '1' ? `M${x + 4} ${y + 4}h1v1h-1z` : '')).join('');
+  const svg = make('svg', { viewBox: `0 0 ${size} ${size}`, class: 'qr', role: 'img', 'aria-label': 'スマホで開くアドレスの QR コード', 'shape-rendering': 'crispEdges' });
+  svg.append(make('rect', { width: size, height: size, fill: '#fff' }), make('path', { d: dots, fill: '#000' }));
+  return svg;
+}
+
+function phoneSettings() {
+  const box = h('section.phone', {}, h('h2', {}, 'スマホで遊ぶ'));
+  if (!place.address) {
+    box.append(h('p.soft', {}, 'アプリを終了し、python -m roleplay --lan で起動し直すと、同じ Wi-Fi のスマホから開けるようになります。'));
+    return box;
+  }
+  const list = h('div');
+  let drawn = '';
+  const refresh = async () => {
+    const { devices } = await api('GET', '/devices');
+    if (JSON.stringify(devices) === drawn) return;
+    drawn = JSON.stringify(devices);
+    list.replaceChildren(...(devices.length ? devices.map(d => h('div.fact', {}, h('div.row', {},
+      h('span', {}, d.name, h('span.soft', {}, ` ${date(d.added_at)} に許可 / 最後に使ったのは ${date(d.seen_at)}`)),
+      button('取り消す', async () => {
+        if (!confirm(`${d.name} の許可を取り消しますか?もう一度使うには、許可し直しが必要です。`)) return;
+        await api('DELETE', `/devices/${d.id}`);
+        await refresh();
+      }, '.plain.danger.push')))) : [h('p.soft', {}, '許可した機器はありません。')]));
+  };
+  api('GET', '/devices').then(({ qr }) => {
+    box.append(h('div.scan', {}, qrPicture(qr), h('div', {}, h('p', {}, 'スマホのカメラで読み取るか、次のアドレスを開きます。'), h('p', {}, h('b', {}, place.address)),
+      h('p.soft', {}, '初めての機器は「許可を求める」を押すと、この画面に番号が出ます。通信は暗号化されないので、家の Wi-Fi だけで使ってください。'))),
+      h('h3', {}, '許可した機器'), list);
+    const timer = setInterval(() => box.isConnected ? refresh().catch(() => {}) : clearInterval(timer), 2000);
+    return refresh();
+  }).catch(error => box.append(h('p.bad', {}, error.message)));
+  return box;
+}
+
+/** 許可を求めている機器を、画面の上に出す。 */
+const knock = document.getElementById('knock');
+let knocking = '';
+async function watchKnocks() {
+  // 開いている窓の後ろに隠れると押せないので、窓の中に出す
+  const front = [...document.querySelectorAll('dialog[open]')].at(-1);
+  if (front && knock.parentElement !== front) front.prepend(knock);
+  if (!front && knock.nextElementSibling !== main) main.before(knock);
+  try {
+    const { waiting } = await api('GET', '/devices');
+    if (JSON.stringify(waiting) !== knocking) { // 変わったときだけ作り直し、押しかけたボタンを消さない
+      knocking = JSON.stringify(waiting);
+      const answer = (w, allow) => button(allow ? '許可する' : '断る', async () => {
+        await api('PUT', '/devices/waiting', { code: w.code, allow });
+        say(allow ? `${w.name} を許可しました。` : '断りました。');
+        await watchKnocks();
+      }, allow ? '.main' : '');
+      knock.replaceChildren(...waiting.map(w => h('div.row', {},
+        h('span', {}, `${w.name}(${w.ip})が接続を求めています。機器の画面の番号が `, h('b', {}, w.code), ' と同じなら、許可してください。'),
+        answer(w, true), answer(w, false))));
+    }
+  } catch { /* サーバーが止まっている間は、次の機会に確かめる */ }
+}
 
 // LLM の選択
 
@@ -115,7 +189,7 @@ function drawLLM(state) {
     try { await api('PUT', '/llm', next); drawLLM({ ...state, ...next }); } catch (failure) { say(failure.message); drawLLM(state); }
   } }, h('option', { value: '', selected: !local }, 'claude'),
     listed.length > 0 && h('optgroup', { label: 'LM Studio' }, listed.map(m => h('option', { value: m.id, selected: local && m.id === model }, label(m)))));
-  document.getElementById('llm').replaceChildren(select, h('button', { type: 'button', onclick: () => connectDialog(state) }, '接続'));
+  document.getElementById('llm').replaceChildren(...shown([select, place.here && h('button', { type: 'button', onclick: () => connectDialog(state) }, '接続')]));
   llmNote.textContent = !local ? '設定、記憶、会話は claude に送られます。'
     : `設定、記憶、会話は LM Studio(${new URL(url).host})に送られます。`
       + (now?.context && now.context < 16000 ? '文脈の長さが短いので、古い会話が抜けやすくなります。' : '');
@@ -927,6 +1001,9 @@ async function render() {
   main.replaceChildren(...shown(content));
 }
 addEventListener('hashchange', () => { scrollTo(0, 0); render(); });
-loadLLM();
+api('GET', '/place').then(answer => {
+  place = answer;
+  if (place.here && place.address) { watchKnocks(); setInterval(watchKnocks, 2000); }
+}).catch(() => {}).finally(loadLLM);
 useSettings({ enter_sends: true });
 api('GET', '/settings').then(useSettings).catch(error => say(error.message)).finally(render);

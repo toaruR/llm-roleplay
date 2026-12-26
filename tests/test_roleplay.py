@@ -4,12 +4,13 @@ import re
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
 
-from roleplay import images, instructions, memory, people, prompt, stories
+from roleplay import devices, images, instructions, memory, people, prompt, stories
 from roleplay.llm import Claude, LLMError, LMStudio, Switch
 from roleplay.server import App, make_server
 from roleplay.store import Conflict, NotFound, Store
@@ -1056,9 +1057,74 @@ class ServerTest(Base):
         self.turn(player="3")
         self.assertEqual([r for _, r in self.replies()], ["claude の返事", "あい", "claude の返事"])
 
+    def test_devices_need_permission_on_this_pc(self):
+        door = make_server(self.app, 0, lan=True)
+        threading.Thread(target=door.serve_forever, daemon=True).start()
+        self.addCleanup(door.server_close)
+        self.addCleanup(door.shutdown)
+        port = door.server_address[1]
 
-if __name__ == "__main__":
-    unittest.main()
+        def phone(method, path, body=None, cookie="", **headers):
+            connection = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+            headers = {"Content-Type": "application/json", "User-Agent": "x (iPhone; <b>)", "Cookie": cookie, **headers}
+            connection.request(method, path, None if body is None else json.dumps(body), headers)
+            response = connection.getresponse()
+            text = response.read().decode()
+            connection.close()
+            return response.status, text, response.getheader("Set-Cookie")
+
+        # 許可されるまでは、許可を求める画面しか使えない
+        self.assertIn("許可を求める", phone("GET", "/")[1])
+        for method, path, body in (("GET", "/app.js", None), ("GET", "/api/profiles", None), ("GET", "/images/1", None),
+                                   ("DELETE", f"/api/sessions/{self.id}", None), ("POST", f"/api/sessions/{self.id}/turns", {"player": "x"}),
+                                   ("GET", "/api/devices", None), ("PUT", "/api/devices/waiting", {"code": "0000", "allow": True})):
+            self.assertEqual(phone(method, path, body, "roleplay_device=x")[0], 401, path)
+        self.assertEqual(phone("POST", "/pair", {"x": "a" * 2000})[0], 400)
+        self.assertEqual(phone("POST", "/pair", {}, Origin="http://evil.example")[0], 403)
+        self.assertEqual(phone("GET", "/", Host=f"evil.example:{port}")[0], 403)
+
+        first = json.loads(phone("POST", "/pair", {})[1])
+        mine = json.loads(phone("POST", "/pair", {})[1])  # 求め直すと、前の番号は使えない
+        self.assertEqual(json.loads(phone("POST", "/pair/state", {"secret": first["secret"]})[1]), {"state": "gone"})
+        self.assertEqual(json.loads(phone("POST", "/pair/state", {"secret": mine["secret"]})[1]), {"state": "waiting"})
+        state = json.loads(self.call("GET", "/api/devices")[1])
+        self.assertEqual(state["waiting"], [{"code": mine["code"], "name": "iPhone", "ip": "127.0.0.1"}])
+        self.assertEqual((state["address"], len(state["qr"])), (f"http://127.0.0.1:{port}/", 29))
+        self.assertNotIn(mine["secret"], json.dumps(state))
+        self.assertEqual(self.call("PUT", "/api/devices/waiting", {"code": mine["code"], "allow": True})[0], 200)
+        _, text, cookie = phone("POST", "/pair/state", {"secret": mine["secret"]})
+        self.assertEqual(json.loads(text), {"state": "allowed"})
+        self.assertIn("HttpOnly", cookie)
+        self.assertEqual(json.loads(phone("POST", "/pair/state", {"secret": mine["secret"]})[1]), {"state": "gone"})  # 目印は一度だけ
+
+        # 許可した後は遊べるが、接続先と機器の管理は PC からだけ
+        cookie = cookie.split(";")[0]
+        self.assertNotIn(cookie.split("=")[1].encode(), self.store.path.read_bytes())
+        self.assertIn("/app.js", phone("GET", "/", cookie=cookie)[1])
+        self.assertEqual(json.loads(phone("GET", "/api/place", cookie=cookie)[1])["here"], False)
+        self.assertIn('"done": true', phone("POST", f"/api/sessions/{self.id}/turns", {"player": "やあ"}, cookie)[1])
+        for method, path, body in (("PUT", "/api/llm/server", {"url": "http://127.0.0.1:1"}), ("GET", "/api/devices", None),
+                                   ("PUT", "/api/devices/waiting", {"code": "0000", "allow": True}), ("DELETE", "/api/devices/1", None)):
+            self.assertEqual(phone(method, path, body, cookie)[0], 403, path)
+        self.assertEqual(phone("GET", "/api/profiles", cookie=cookie, Origin="http://evil.example")[0], 403)
+        [device] = json.loads(self.call("GET", "/api/devices")[1])["devices"]
+        self.assertEqual(self.call("DELETE", f"/api/devices/{device['id']}")[0], 200)
+        self.assertEqual(phone("GET", "/api/profiles", cookie=cookie)[0], 401)
+
+        # 断る、時間切れ
+        mine = json.loads(phone("POST", "/pair", {})[1])
+        self.assertEqual(self.call("PUT", "/api/devices/waiting", {"code": mine["code"], "allow": False})[0], 200)
+        self.assertEqual(json.loads(phone("POST", "/pair/state", {"secret": mine["secret"]})[1]), {"state": "gone"})
+        mine = json.loads(phone("POST", "/pair", {})[1])
+        with mock.patch("roleplay.devices.time.time", return_value=time.time() + 301):
+            self.assertEqual(self.call("PUT", "/api/devices/waiting", {"code": mine["code"], "allow": True})[0], 400)
+        for n in range(devices.MAX_WAITING):
+            self.app.devices.ask(f"192.168.0.{n}", "")
+        self.assertEqual(phone("POST", "/pair", {})[0], 429)
+
+    def test_only_home_addresses_are_opened(self):
+        self.assertTrue(all(map(devices.is_home, ("192.168.0.10", "10.1.2.3", "172.16.0.1"))))
+        self.assertFalse(any(map(devices.is_home, ("0.0.0.0", "8.8.8.8", "127.0.0.1", "172.32.0.1", "::", "x", ""))))
 
     def test_images_over_http(self):
         path = f"/api/stories/{self.story}/images/upload?subject="
@@ -1079,3 +1145,7 @@ if __name__ == "__main__":
         self.assertNotIn("file", json.loads(self.call("GET", "/api/stories")[1])[0]["images"][0])
         self.assertEqual(self.call("PUT", "/api/painter", {"kind": "x"})[0], 400)
         self.assertEqual(self.call("DELETE", f"/api/images/{image}")[0], 200)
+
+
+if __name__ == "__main__":
+    unittest.main()

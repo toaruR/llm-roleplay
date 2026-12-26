@@ -132,6 +132,18 @@ dialog > p.soft { margin-bottom: 12px; }
 .plot { margin: 0; padding-left: 1.4em; }
 .plot .done { color: var(--soft); text-decoration: line-through; }
 
+#knock { position: sticky; top: 0; z-index: 3; background: var(--panel); border-bottom: 2px solid var(--ink); }
+#knock:empty { display: none; }
+#knock .row { padding: 10px 20px; }
+dialog #knock { margin: 0 0 16px; border: 2px solid var(--ink); border-radius: 8px; }
+#knock b { font-size: 20px; letter-spacing: .1em; }
+.phone { margin-top: 22px; padding-top: 16px; border-top: 1px solid var(--line); }
+.scan { display: flex; flex-wrap: wrap; gap: 18px; align-items: center; margin: 10px 0 16px; }
+.scan > div { flex: 1 1 240px; }
+.qr { width: 190px; height: 190px; border-radius: 6px; }
+.pair { max-width: 26em; padding-top: 12vh; }
+#code { margin: 20px 0; font-size: 52px; font-weight: 700; letter-spacing: .15em; }
+
 #toast { position: fixed; left: 50%; bottom: 90px; z-index: 5; max-width: min(560px, 90vw); padding: 9px 16px; border-radius: 6px; background: var(--ink); color: var(--bg); transform: translateX(-50%); }
 #toast:empty { display: none; }
 
